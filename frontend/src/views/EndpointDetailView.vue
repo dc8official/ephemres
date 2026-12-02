@@ -1238,7 +1238,7 @@ function openInterfaceModal() {
 }
 
 function addInterfaceRow() {
-  const nextIdx = (editingInterfaces.value.length + 1)
+  const nextIdx = editingInterfaces.value.reduce((max, r) => Math.max(max, Number(r.index) || 0), 0) + 1
   editingInterfaces.value.push(editRow(nextIdx, `GigabitEthernet0/${nextIdx}`, null, 'lan'))
 }
 

@@ -181,16 +181,21 @@ def encrypt(keys: LocalizedKeys, plaintext: bytes, boots: int, time: int, salt: 
     """(ciphertext, msgPrivacyParameters)."""
     if keys.priv not in _PRIV:
         raise UsmError("no privacy protocol")
+    if not (0 <= boots <= 0xFFFFFFFF and 0 <= time <= 0xFFFFFFFF):
+        raise UsmError("invalid engine boots or engine time")
     cipher, needed, _ = _PRIV[keys.priv]
-    if keys.priv in _DES_FAMILY:
-        priv_params = boots.to_bytes(4, "big") + (salt.next() & 0xFFFFFFFF).to_bytes(4, "big")
-        # CBC needs whole 8-byte blocks; the receiver reads the BER length and ignores the
-        # padding, so its value does not matter.
-        padded = plaintext + b"\x00" * (-len(plaintext) % 8)
-        return libcrypto.cipher(cipher, keys.priv_key[:needed - 8], _des_iv(keys, priv_params), padded, True), priv_params
-    priv_params = salt.next().to_bytes(8, "big")
-    iv = boots.to_bytes(4, "big") + time.to_bytes(4, "big") + priv_params
-    return libcrypto.cipher(cipher, keys.priv_key[:needed], iv, plaintext, True), priv_params
+    try:
+        if keys.priv in _DES_FAMILY:
+            priv_params = boots.to_bytes(4, "big") + (salt.next() & 0xFFFFFFFF).to_bytes(4, "big")
+            # CBC needs whole 8-byte blocks; the receiver reads the BER length and ignores the
+            # padding, so its value does not matter.
+            padded = plaintext + b"\x00" * (-len(plaintext) % 8)
+            return libcrypto.cipher(cipher, keys.priv_key[:needed - 8], _des_iv(keys, priv_params), padded, True), priv_params
+        priv_params = salt.next().to_bytes(8, "big")
+        iv = boots.to_bytes(4, "big") + time.to_bytes(4, "big") + priv_params
+        return libcrypto.cipher(cipher, keys.priv_key[:needed], iv, plaintext, True), priv_params
+    except libcrypto.CipherError as exc:
+        raise UsmError(str(exc)) from exc
 
 
 def decrypt(keys: LocalizedKeys, ciphertext: bytes, priv_params: bytes, boots: int, time: int) -> bytes:
@@ -198,6 +203,8 @@ def decrypt(keys: LocalizedKeys, ciphertext: bytes, priv_params: bytes, boots: i
         raise UsmError("no privacy protocol")
     if len(priv_params) != 8:
         raise UsmError("privacy parameters must be 8 bytes")
+    if not (0 <= boots <= 0xFFFFFFFF and 0 <= time <= 0xFFFFFFFF):
+        raise UsmError("invalid engine boots or engine time")
     cipher, needed, _ = _PRIV[keys.priv]
     try:
         if keys.priv in _DES_FAMILY:

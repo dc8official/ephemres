@@ -180,6 +180,7 @@ on_exit() {
         systemctl daemon-reload || true
         systemctl start ephemres-api ephemres-engine || true
         systemctl start ephemres-snmpd 2>/dev/null || true
+        systemctl is-enabled ephemres-flowd &>/dev/null && systemctl start ephemres-flowd 2>/dev/null || true
     else
         # New code over a database that was not (fully) migrated: neither version can run it.
         echo -e "${RED}[ERROR] The new code is in ${INSTALL_DIR} but the database was not migrated, so the services stay stopped.${NC}" >&2
@@ -363,7 +364,7 @@ if [[ ${DRY_RUN} -eq 0 ]]; then
         fi
     else
         echo -e "${RED}[ERROR] Database backup failed. Aborting upgrade to preserve data safety.${NC}" >&2
-        echo -e "${YELLOW}[HINT] If PostgreSQL connection slots are exhausted, stop background services first: 'systemctl stop ephemres-engine ephemres-api ephemres-flowd' or 'systemctl restart postgresql'.${NC}" >&2
+        echo -e "${YELLOW}[HINT] If PostgreSQL connection slots are exhausted, stop background services first: 'systemctl stop ephemres-engine ephemres-api ephemres-flowd ephemres-snmpd' or 'systemctl restart postgresql'.${NC}" >&2
         exit 1
     fi
 else
@@ -489,7 +490,7 @@ if [[ ${DRY_RUN} -eq 0 ]]; then
     pause_services
     echo -e "${GREEN}[INFO] Platform services are stopped${PAUSED_UNITS[*]:+ (${PAUSED_UNITS[*]})}.${NC}"
 else
-    echo -e "[DRY-RUN] Would run: systemctl stop ephemres-engine ephemres-api ephemres-flowd"
+    echo -e "[DRY-RUN] Would run: systemctl stop ephemres-engine ephemres-api ephemres-flowd ephemres-snmpd"
 fi
 
 # 6. Release already fetched and built (before anything stopped); system capabilities
@@ -519,6 +520,8 @@ if [[ ${DRY_RUN} -eq 0 ]]; then
     chown -R ephemres:ephemres /run/ephemres /var/log/ephemres 2>/dev/null || true
     if [[ "${SOURCE_DIR}" != "${INSTALL_DIR}" ]]; then
         echo -e "${GREEN}[INFO] Syncing repository files from ${SOURCE_DIR} to ${INSTALL_DIR}...${NC}"
+        # Mark before rsync runs so a partial transfer does not restart old services on mixed code.
+        CODE_SYNCED=1
         # --delete removes anything the source lacks, so runtime state that only exists in
         # ${INSTALL_DIR} (the venv, .env files, the password reset report) must be excluded.
         # Patterns are anchored to the transfer root: unanchored names also match deep inside
@@ -539,8 +542,9 @@ if [[ ${DRY_RUN} -eq 0 ]]; then
             --exclude='/certs' \
             "${SOURCE_DIR}/" "${INSTALL_DIR}/"
         chown -R ephemres:ephemres "${INSTALL_DIR}"
+    else
+        CODE_SYNCED=1
     fi
-    CODE_SYNCED=1
 else
     echo -e "[DRY-RUN] Would rsync codebase to ${INSTALL_DIR} and set ownership to ephemres:ephemres"
 fi

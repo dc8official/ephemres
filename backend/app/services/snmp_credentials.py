@@ -261,3 +261,24 @@ def adhoc_set(fields: Dict[str, Any], secrets: Dict[str, str]) -> CredentialSet:
         retries=int(fields.get("retries") if fields.get("retries") is not None else 1),
         secrets=_clean_secrets(fields["version"], fields, secrets),
     )
+
+
+def merge_for_test(base: CredentialSet, changes: Dict[str, Any],
+                   new_secrets: Dict[str, Optional[str]]) -> CredentialSet:
+    """Builds an in-memory CredentialSet for Test: unsaved edits override the stored fields,
+    and stored secrets are kept for any secret field left empty."""
+    fields = {k: getattr(base, k) for k in ("name", "version", "username", "auth_protocol", "priv_protocol",
+                                            "priv_same", "context", "port", "timeout_ms", "retries")}
+    fields.update(changes)
+    fields = _clean(fields)
+    secrets = dict(base.secrets)
+    secrets.update({k: v for k, v in new_secrets.items() if v})
+    validate({**fields, "name": fields.get("name") or base.name}, secrets)
+    return CredentialSet(
+        id=base.id, name=fields.get("name") or base.name, version=fields["version"], username=fields.get("username"),
+        auth_protocol=fields.get("auth_protocol"), priv_protocol=fields.get("priv_protocol"),
+        priv_same=bool(fields.get("priv_same")), context=fields.get("context") or "",
+        port=int(fields.get("port") or 161), timeout_ms=int(fields.get("timeout_ms") or 2000),
+        retries=int(fields.get("retries") if fields.get("retries") is not None else 1),
+        secrets=_clean_secrets(fields["version"], fields, secrets),
+    )

@@ -66,3 +66,15 @@ def test_sysuptime_wrapping_after_497_days_is_not_a_reboot():
     assert uptime_went_back(100, 200) is False
     assert uptime_went_back(100, 100) is False
     assert uptime_went_back(None, 5) is False and uptime_went_back(5, None) is False
+
+
+def test_counter_delta_rejects_oversized_32_bit_and_bigint_overflow():
+    # Oversized 32-bit counter (> COUNTER32 - 1) must be discarded instead of yielding negative delta.
+    prev = reading(T0, 100_000, [COUNTER32 + 100, 0, 0, 0, 0, 0, 0, 0], hc=False)
+    cur = reading(T0 + 60, 106_000, [50, 0, 0, 0, 0, 0, 0, 0], hc=False)
+    assert counter_delta(prev, cur, 60, None) is None
+
+    # 64-bit delta exceeding signed PostgreSQL BIGINT max must be discarded.
+    prev_64 = reading(T0, 100_000, [0, 0, 0, 0, 0, 0, 0, 0], hc=True)
+    cur_64 = reading(T0 + 60, 106_000, [(1 << 63), 0, 0, 0, 0, 0, 0, 0], hc=True)
+    assert counter_delta(prev_64, cur_64, 60, None) is None

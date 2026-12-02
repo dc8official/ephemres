@@ -322,3 +322,4 @@ def test_pdf_port_label_uses_the_same_names():
     assert format_port_label(443, 17) == "443 / QUIC (HTTP/3)"
     assert format_port_label(1433, 6) == "1433 / MS SQL"
     assert format_port_label(1434, 6) == "1434 / TCP"
+    assert format_port_label(9999, 132) == "9999 / SCTP"

@@ -212,8 +212,12 @@ def dec_oid(raw: bytes) -> Oid:
     value = 0
     for i, byte in enumerate(raw):
         value = (value << 7) | (byte & 0x7F)
+        if value > 0xFFFFFFFF:
+            raise BerError("OID sub-identifier exceeds 32 bits")
         if not byte & 0x80:
             arcs.append(value)
+            if len(arcs) > 128:
+                raise BerError("OID exceeds 128 sub-identifiers")
             value = 0
         elif i == len(raw) - 1:
             raise BerError("OID ends mid sub-identifier")

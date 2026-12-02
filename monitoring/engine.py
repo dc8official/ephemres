@@ -455,6 +455,7 @@ async def main() -> None:
                             reg_ep.id,
                         )
                         await endpoint_registry.remove_endpoint(reg_ep.id)
+                        ttl_watch.forget(str(reg_ep.id))
                         async with states_lock:
                             endpoint_states.pop(str(reg_ep.id), None)
 

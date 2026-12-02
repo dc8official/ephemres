@@ -216,7 +216,6 @@
       class="modal-overlay" 
       v-if="showChannelModal" 
       @click.self="closeChannelModal"
-      @keydown="onChannelModalKeydown"
     >
       <div 
         ref="channelModalRef"
@@ -466,9 +465,10 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, nextTick } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { useToast } from 'primevue/usetoast'
 import { useConfirm } from 'primevue/useconfirm'
+import { useModalDialog } from '../../composables/useModalDialog.js'
 import {
   getAlertChannels,
   createAlertChannel,
@@ -539,7 +539,6 @@ const channelScope = ref('all')
 const endpointSearchFilter = ref('')
 
 const channelModalRef = ref(null)
-let channelOpenerElement = null
 
 // ids are the backend's channel_type values (schemas/alerts.ChannelType); any other value is
 // rejected with a 422.
@@ -640,7 +639,6 @@ function selectProvider(providerId) {
 }
 
 function openAddChannelModal() {
-  channelOpenerElement = document.activeElement
   editingChannelId.value = null
   selectedProvider.value = 'TEAMS'
   channelForm.name = ''
@@ -662,15 +660,11 @@ function openAddChannelModal() {
   channelScope.value = 'all'
   modalTestResult.value = null
   showChannelModal.value = true
-  nextTick(() => {
-    channelModalRef.value?.querySelector('button, input, [tabindex="0"]')?.focus()
-  })
 }
 
 // The channel's secrets arrive masked (•). Saving without retyping them sends the masks back,
 // which the server reads as "keep the stored value" (routers/alerts._merge_channel_config).
 function openEditChannelModal(ch) {
-  channelOpenerElement = document.activeElement
   editingChannelId.value = ch.id
   selectedProvider.value = ch.channel_type
   channelForm.name = ch.name
@@ -696,23 +690,13 @@ function openEditChannelModal(ch) {
 
   modalTestResult.value = null
   showChannelModal.value = true
-  nextTick(() => {
-    channelModalRef.value?.querySelector('button, input, [tabindex="0"]')?.focus()
-  })
 }
 
 function closeChannelModal() {
   showChannelModal.value = false
-  nextTick(() => {
-    channelOpenerElement?.focus()
-  })
 }
 
-function onChannelModalKeydown(e) {
-  if (e.key === 'Escape') {
-    closeChannelModal()
-  }
-}
+useModalDialog(showChannelModal, closeChannelModal)
 
 async function fetchChannels() {
   channelsLoading.value = true

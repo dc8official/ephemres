@@ -95,9 +95,11 @@ export function setUserState(userData) {
   isOperatorOrAdmin.value = ['ADMIN', 'OPERATOR'].includes(userData.role)
   mustChangePassword.value = !!userData.must_change_password
 
-  try {
-    resetConnection()
-  } catch (e) {}
+  if (!mustChangePassword.value) {
+    try {
+      resetConnection()
+    } catch (e) {}
+  }
 }
 
 export function clearUserState() {

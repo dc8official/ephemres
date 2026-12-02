@@ -360,13 +360,10 @@ sflow {
 
 When network devices export flows from loopback interfaces, secondary management subnets, or CARP VIPs, Ephemres's automatic correlator tracks them as **Unmatched Exporters**:
 
-1. Open the **Bandwidth** fleet dashboard from the top navigation bar.
-2. If unmatched exporters are detected, an alert banner appears:
-   > `⚠️ Unmatched Flow Exporter Detected: 10.255.255.1 is streaming NetFlow but is not registered to an endpoint.`
-3. Click **Map Exporter IP**:
-   - Select the corresponding managed device from the dropdown.
-   - Click **Bind Exporter IP**.
-4. The secondary IP is added to the endpoint's `flow_exporter_ips` array and immediately synchronized to the in-memory correlator via FastStore / PostgreSQL sync (`channel:registry_sync`).
+1. Open the **Traffic** page from the top navigation bar.
+2. If unregistered flow senders are detected, a one-line notice appears near the top listing the addresses and rates:
+   - Click **Review** to inspect the list, then choose **Enroll** (create a new `FLOW_EXPORTER` endpoint) or **Link** (bind the exporter IP to an existing monitored router/endpoint).
+3. The secondary IP is added to the endpoint's `flow_exporter_ips` array and immediately synchronized to the in-memory correlator via FastStore / PostgreSQL sync (`channel:registry_sync`).
 
 > **Flows from an unmatched exporter are not stored.** flowd drops packets from any sender that is not an endpoint's primary IP or one of its `flow_exporter_ips` before parsing them, so nobody who can reach UDP 2055/4739 can fill the flow buffer or the database. The sender still shows in the banner, with its flow rate (for IPFIX, packets per second, since IPFIX headers carry no record count). Its traffic appears from the moment it is mapped or enrolled. Flows stored before this change under the placeholder exporter (`00000000-…`) stay until retention removes them.
 

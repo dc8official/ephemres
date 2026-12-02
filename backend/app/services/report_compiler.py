@@ -19,6 +19,7 @@ from app.models.system_setting import AppSetting
 from app.services import conversations as conversation_queries
 from app.services.flow_metrics import (
     PORTED_PROTOCOLS,
+    PROTOCOL_MAP,
     ROLE_WAN,
     ZONE_EAST_WEST,
     ZONE_EXTERNAL_TRANSIT,
@@ -124,7 +125,7 @@ def format_port_label(port: int, proto: int) -> str:
     name = service_name(proto, p)
     if name:
         return f"{p} / {name}"
-    proto_name = "TCP" if proto == 6 else ("UDP" if proto == 17 else f"Proto {proto}")
+    proto_name = PROTOCOL_MAP.get(int(proto or 0), f"Proto {proto}")
     return f"{p} / {proto_name}"
 
 

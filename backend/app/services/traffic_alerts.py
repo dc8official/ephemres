@@ -210,18 +210,21 @@ async def evaluate(
     for eid, idx, bucket, in_b, out_b in res.fetchall():
         rows.setdefault((str(eid), int(idx)), {})[_minute(bucket)] = (int(in_b or 0), int(out_b or 0))
 
-    # Links with any data in the last 24 h: only those can "go silent".
-    armed: set = set()
+    # Links with any flow data in the last 24 h: only those can "go silent" (kept strictly
+    # on flow_interface_minute_rollups so dual SNMP+flow routers still alert when flows stop).
+    flow_last: Dict[Tuple[str, int], datetime] = {}
     if flow_collection_on:
         res = await db.execute(
             text("""
-                SELECT DISTINCT exporter_id, interface_idx FROM flow_interface_minute_rollups
+                SELECT exporter_id, interface_idx, MAX(bucket) AS last_flow_bucket
+                FROM flow_interface_minute_rollups
                 WHERE exporter_id = ANY(CAST(:ids AS uuid[]))
                   AND bucket >= CAST(:since AS timestamptz) AND bucket < CAST(:end AS timestamptz)
+                GROUP BY exporter_id, interface_idx
             """),
             {"ids": tuple({str(l.exporter_id) for l in links}), "since": end - SILENT_ARMED_WITHIN, "end": end},
         )
-        armed = {(str(r[0]), int(r[1])) for r in res.fetchall()}
+        flow_last = {(str(r[0]), int(r[1])): _minute(r[2]) for r in res.fetchall() if r[2] is not None}
 
     state = await _load_state(db, links)
     events: List[TrafficEvent] = []
@@ -270,16 +273,17 @@ async def evaluate(
                     await _save_state(db, link, kind, True, st["since"], peak, now)
 
         st = state.get((key[0], key[1], "silent"), {"active": False, "since": None, "peak": None})
-        has_recent = any(m in link_rows for m in last_silent)
+        last_flow = flow_last.get(key)
+        has_recent = last_flow is not None and last_flow >= last_silent[0]
         if not st["active"]:
-            if flow_collection_on and key in armed and not has_recent:
+            if flow_collection_on and key in flow_last and not has_recent:
                 await _save_state(db, link, "silent", True, last_silent[0], None, now)
                 events.append(TrafficEvent(
                     SILENT, link,
                     f"{label}: no flow data for {SILENT_MINUTES} min (link down, or the router stopped exporting)",
                     {"Link": f"{link.name} ({link.speed_mbps} Mbps)", "Last seen": "over 15 min ago"},
                 ))
-        elif has_recent and (end - timedelta(minutes=1)) in link_rows:
+        elif last_flow is not None and last_flow >= end - timedelta(minutes=1):
             since = st["since"] or last_silent[0]
             await _save_state(db, link, "silent", False, None, None, now)
             events.append(TrafficEvent(

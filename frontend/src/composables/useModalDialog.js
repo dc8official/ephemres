@@ -10,7 +10,7 @@ const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([t
 // The dialog is found in the document instead of through a template ref, so a view only has to
 // call this next to its "is open" ref. With several open, the last one in the document is on
 // top, and that is the one the keys act on.
-export function useModalDialog(isOpen, close) {
+export function useModalDialog(isOpen, close, options = {}) {
   let opener = null
   let dialog = null
 
@@ -48,8 +48,14 @@ export function useModalDialog(isOpen, close) {
       opener = document.activeElement
       window.addEventListener('keydown', onKeydown)
       await nextTick()
+      if (!isOpen.value) return
       const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]')
       dialog = dialogs[dialogs.length - 1] || null
+      const preferred = typeof options.initialFocus === 'function' ? options.initialFocus() : null
+      if (preferred && (!dialog || dialog.contains(preferred))) {
+        preferred.focus()
+        return
+      }
       // The first field, not the close button: opening a form should let you start typing.
       const items = focusable()
       const target = items.find((el) => el.matches('input, select, textarea')) || items[0]

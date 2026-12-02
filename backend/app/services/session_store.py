@@ -133,9 +133,40 @@ class PostgresSessionStore(SessionStore):
     each session ended.
     """
 
+    # Ends one account's expired sessions inside register_session so the user-locked transaction
+    # never writes ended_sessions rows for other accounts (which would take FOR KEY SHARE on
+    # another user's row and deadlock against concurrent sign-ins).
+    _SWEEP_USER_ENDED_SQL = f"""
+        WITH candidates AS (
+            SELECT s.id, s.jti, s.user_id, u.session_idle_minutes AS idle_minutes,
+                   s.last_activity_at + make_interval(mins => u.session_idle_minutes) AS idle_end,
+                   CASE WHEN r.role_name = '{session_policy.ADMIN}'
+                        THEN LEAST(s.expires_at, s.created_at + make_interval(
+                                 secs => {int(session_policy.ADMIN_ABSOLUTE_LIFETIME.total_seconds())}))
+                        ELSE s.expires_at
+                   END AS hard_end
+            FROM user_sessions s
+            JOIN users u ON u.id = s.user_id
+            LEFT JOIN roles r ON r.id = u.role_id
+            WHERE s.user_id = CAST(:uid AS uuid)
+        ),
+        dead AS (
+            DELETE FROM user_sessions s USING candidates c
+            WHERE s.id = c.id AND LEAST(c.idle_end, c.hard_end) <= CAST(:now AS timestamptz)
+            RETURNING c.jti, c.user_id, c.idle_minutes, c.idle_end, c.hard_end
+        )
+        INSERT INTO ended_sessions (jti, user_id, reason, idle_minutes, ended_at)
+        SELECT jti, user_id,
+               CASE WHEN idle_end <= hard_end THEN '{session_policy.IDLE_TIMEOUT}'
+                    ELSE '{session_policy.ABSOLUTE_TIMEOUT}' END,
+               CASE WHEN idle_end <= hard_end THEN idle_minutes END,
+               CAST(:now AS timestamptz)
+        FROM dead
+        ON CONFLICT (jti) DO NOTHING
+    """
+
     # Ends every session whose idle timeout or absolute end has passed and records why. Run on
-    # each sign-in for all accounts (the tables hold a few rows per user), which also clears
-    # the rows of browsers that were simply closed. Whichever end came first is the reason.
+    # periodic sweeps (outside a per-user lock) to clear browsers that were simply closed.
     _SWEEP_ENDED_SQL = f"""
         WITH candidates AS (
             SELECT s.id, s.jti, s.user_id, u.session_idle_minutes AS idle_minutes,
@@ -209,21 +240,16 @@ class PostgresSessionStore(SessionStore):
 
         async with self.session_factory() as db:
             try:
-                # 0. One sign-in at a time per account: the account's row is locked until this
-                #    commits. Two at the same moment each counted only their own new session
-                #    in step 3, which left the account one over its limit.
+                # 0. One sign-in at a time per account: FOR NO KEY UPDATE serializes concurrent
+                #    sign-ins for this account without conflicting with FK FOR KEY SHARE checks.
                 await db.execute(
-                    text("SELECT id FROM users WHERE id = CAST(:uid AS uuid) FOR UPDATE"),
+                    text("SELECT id FROM users WHERE id = CAST(:uid AS uuid) FOR NO KEY UPDATE"),
                     {"uid": u_uuid},
                 )
 
-                # 1. End every session that has timed out, so it neither counts against the
-                #    session limit nor gets reported as "signed in elsewhere" below.
-                await db.execute(text(self._SWEEP_ENDED_SQL), {"now": now})
-                await db.execute(
-                    text("DELETE FROM ended_sessions WHERE ended_at < CAST(:before AS timestamptz)"),
-                    {"before": now - session_policy.ENDED_SESSION_RETENTION},
-                )
+                # 1. End this account's expired sessions inside the locked transaction so they do
+                #    not count against the session limit or get evicted as "signed in elsewhere".
+                await db.execute(text(self._SWEEP_USER_ENDED_SQL), {"uid": u_uuid, "now": now})
 
                 # 2. Insert the new session; signing in counts as interaction.
                 db.add(
@@ -249,6 +275,21 @@ class PostgresSessionStore(SessionStore):
             except Exception as e:
                 await db.rollback()
                 logger.error("PostgresSessionStore.register_session error: %s", e)
+                return
+
+        # Best-effort global cleanup outside the per-user lock so expired rows from closed
+        # browsers are swept without cross-account lock inversion.
+        async with self.session_factory() as db:
+            try:
+                await db.execute(text(self._SWEEP_ENDED_SQL), {"now": now})
+                await db.execute(
+                    text("DELETE FROM ended_sessions WHERE ended_at < CAST(:before AS timestamptz)"),
+                    {"before": now - session_policy.ENDED_SESSION_RETENTION},
+                )
+                await db.commit()
+            except Exception as e:
+                await db.rollback()
+                logger.debug("PostgresSessionStore.register_session sweep error: %s", e)
 
     async def is_session_active(self, user_id: str, jti: Optional[str]) -> bool:
         if not jti:

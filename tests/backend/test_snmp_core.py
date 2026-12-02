@@ -481,3 +481,99 @@ def test_survey_command_line_takes_one_password_for_both(monkeypatch, capsys):
     survey.main(["10.0.0.1", "--version", "3", "--user", "u", "--auth", "sha", "--priv", "aes"])
     assert seen["creds"].priv_password is None
     capsys.readouterr()
+
+
+def test_libcrypto_rejects_short_key_or_iv():
+    with pytest.raises(libcrypto.CipherError):
+        libcrypto.cipher("aes-128-cfb", b"\x00" * 8, b"\x00" * 16, b"hello", True)
+    with pytest.raises(libcrypto.CipherError):
+        libcrypto.cipher("aes-128-cfb", b"\x00" * 16, b"\x00" * 8, b"hello", True)
+
+
+def test_ber_rejects_oversized_oid_subidentifier():
+    # Encode a 33-bit sub-identifier (0x1_0000_0000 = 1<<32) after prefix 0x2b (1.3):
+    # 0x90 0x80 0x80 0x80 0x00 = 1 << 28, so 0x90 0x80 0x80 0x80 0x80 0x00 = 1 << 35 > 0xFFFFFFFF
+    with pytest.raises(BerError):
+        ber.dec_oid(bytes([0x2B, 0x90, 0x80, 0x80, 0x80, 0x80, 0x00]))
+
+
+def test_usm_and_v3_client_reject_overflow_boots_and_authpriv_downgrade():
+    keys = usm.derive_keys(b"\x80\x00\x00\x01", "sha", b"authpass1", "aes", b"privpass1")
+    with pytest.raises(usm.UsmError):
+        usm.encrypt(keys, b"abc", -1, 10, usm.SaltCounter())
+    with pytest.raises(usm.UsmError):
+        usm.decrypt(keys, b"abc", b"\x00" * 8, 1 << 32, 10)
+
+    # An authPriv client must reject an authenticated but unencrypted (authNoPriv) RESPONSE PDU.
+    client = SnmpClient("127.0.0.1", UserAuth(b"u", "sha", "authpass1", "aes", "privpass1"))
+    client.engine_id = b"\x80\x00\x00\x01"
+    client._keys = keys
+    client._set_engine_clock(1, 10)
+    pdu = ber.encode_pdu(ber.RESPONSE, 99, 0, 0, [])
+    scoped = ber.enc_seq(ber.enc_octets(client.engine_id), ber.enc_octets(b""), pdu)
+    marker = b"\xAA" * keys.digest_len
+    sec = ber.enc_seq(ber.enc_octets(client.engine_id), ber.enc_int(1), ber.enc_int(10),
+                      ber.enc_octets(b"u"), ber.enc_octets(marker), ber.enc_octets(b""))
+    msg = ber.enc_seq(ber.enc_int(3),
+                      ber.enc_seq(ber.enc_int(55), ber.enc_int(1500), ber.enc_octets(b"\x01"), ber.enc_int(3)),
+                      ber.enc_octets(sec), scoped)
+    at = msg.index(marker)
+    zeroed = msg[:at] + b"\x00" * keys.digest_len + msg[at + keys.digest_len:]
+    signed = zeroed[:at] + usm.sign(keys, zeroed) + zeroed[at + keys.digest_len:]
+    assert client._v3_parse(signed) is None
+
+    # Out-of-range engineBoots in a v3 packet raises BerError (not OverflowError).
+    bad_sec = ber.enc_seq(ber.enc_octets(client.engine_id), ber.enc_int(-5), ber.enc_int(10),
+                          ber.enc_octets(b"u"), ber.enc_octets(b""), ber.enc_octets(b""))
+    bad_msg = ber.enc_seq(ber.enc_int(3),
+                          ber.enc_seq(ber.enc_int(55), ber.enc_int(1500), ber.enc_octets(b"\x00"), ber.enc_int(3)),
+                          ber.enc_octets(bad_sec), scoped)
+    with pytest.raises(BerError):
+        client._v3_split(bad_msg)
+
+
+def test_walk_columns_does_not_double_walk_newly_isolated_columns():
+    man = mib.LLDP_REM_MAN_ADDR_IF_SUBTYPE
+    good = mib.LLDP_REMOTE["lldpRemSysName"]
+
+    async def go():
+        agent = await start_agent(mib=interface_mib(2), drop_with=man)
+        calls = []
+        async with SnmpClient("127.0.0.1", CommunityAuth(b"public"), port=agent.port, timeout=0.1, retries=0) as c:
+            orig_walk = c._walk
+
+            async def spy(active, current, results, use_bulk, errors):
+                calls.append(tuple(active))
+                return await orig_walk(active, current, results, use_bulk, errors)
+
+            c._walk = spy
+            res = await c.walk_columns([good, man])
+            assert len(res[man]) == 1
+        agent.transport.close()
+        # Only one together pass + one single-column walk each for [good] and [man]; never twice.
+        assert calls == [(good, man), (good,), (man,)]
+
+    run(go())
+
+
+def test_merge_for_test_and_unresolvable_survey_host():
+    from uuid import uuid4
+    from app.services import snmp_credentials as sc
+
+    base = sc.CredentialSet(
+        id=uuid4(), name="rtr-v3", version="3", username="netmon",
+        auth_protocol="sha256", priv_protocol="aes", priv_same=False, context="",
+        port=161, timeout_ms=2000, retries=1,
+        secrets={"auth_password": "authsecret1", "priv_password": "privsecret1"},
+    )
+    # Switching priv_protocol to None (authNoPriv test) keeps stored auth_password without retyping.
+    merged_no_priv = sc.merge_for_test(base, {"priv_protocol": None}, {"auth_password": None, "priv_password": None})
+    assert merged_no_priv.priv_protocol is None
+    assert merged_no_priv.secrets == {"auth_password": "authsecret1"}
+
+    # Updating only priv_password keeps stored auth_password.
+    merged_new_priv = sc.merge_for_test(base, {}, {"auth_password": None, "priv_password": "newprivsecret2"})
+    assert merged_new_priv.secrets == {"auth_password": "authsecret1", "priv_password": "newprivsecret2"}
+
+    report = run(run_survey("nonexistent.invalid.example", CommunityAuth(b"public"), timeout=0.1, retries=0, interval=0))
+    assert report["ok"] is False and "Could not reach" in report["error"]

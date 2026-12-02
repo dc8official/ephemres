@@ -8,19 +8,20 @@ This guide provides systematic diagnostic steps, platform logging architecture s
 
 Ephemres incorporates a dual-logging architecture: all standard console output is captured by `systemd-journald`, while automated auto-rotating file handlers mirror structured logs directly to `/var/log/ephemres/` with strict storage quotas (logging to console only if `/var/log/ephemres` is not writable).
 
-### A. The 6 Core Log Streams
+### A. The 7 Core Log Streams
 
 | Log Stream | Destination / Location | Description & Contents | Default Retention / Rotation |
 | :--- | :--- | :--- | :--- |
 | **API Server Daemon** | `journalctl -u ephemres-api`<br>`/var/log/ephemres/ephemres-api.log` | Native ASGI REST request logs, authentication events, session validation, route handling, settings updates, and background workers. | 10 MB per file, 5 rotated backups (max 60 MB total). |
 | **Monitoring Engine** | `journalctl -u ephemres-engine`<br>`/var/log/ephemres/ephemres-engine.log` | 60-second ICMP sweep cycles (5 pings @ 8.0s), route traceroutes, RCA analysis, gap detection, and state transitions. | 10 MB per file, 5 rotated backups (max 60 MB total). |
-| **Flow Collector Daemon** *(v3.2.0+)* | `journalctl -u ephemres-flowd`<br>`/var/log/ephemres/ephemres-flowd.log` | Passive NetFlow v5/v9 and IPFIX UDP packet decoding, template caching, and in-memory aggregation to TimescaleDB. | 10 MB per file, 5 rotated backups (max 60 MB total). |
+| **Flow Collector Daemon** *(v3.2.0+)* | `journalctl -u ephemres-flowd`<br>`/var/log/ephemres/ephemres-flowd.log` | Passive NetFlow v5/v9, IPFIX, and sFlow v5 UDP packet decoding, template caching, and in-memory aggregation to TimescaleDB. | 10 MB per file, 5 rotated backups (max 60 MB total). |
+| **SNMP Poller Daemon** *(v3.3.6+)* | `journalctl -u ephemres-snmpd`<br>`/var/log/ephemres/ephemres-snmpd.log` | SNMPv2c/v3 interface status, counters, LLDP/CDP neighbours, reboot clocks, and per-device quirk profiling. | 10 MB per file, 5 rotated backups (max 60 MB total). |
 | **Platform Error Aggregator** | `/var/log/ephemres/error.log` | Unified platform-wide sink capturing all `ERROR` and `CRITICAL` log records across all Ephemres Python components. | 10 MB per file, 3 rotated backups (max 40 MB total). |
 | **Reverse Proxy (Nginx)** | `/var/log/nginx/access.log`<br>`/var/log/nginx/error.log` | Inbound client HTTP requests, TLS termination, SSE long-polling connection lifecycle, and upstream proxy dispatch. | Managed by system `logrotate` (daily / weekly compression). |
 | **Database & Cache Services** | `journalctl -u postgresql`<br>`/run/ephemres/ephemres_faststore_*.sqlite3` (`/dev/shm` fallback) | PostgreSQL query execution, TimescaleDB hypertable compression jobs, connection pool metrics, and FastStore In-RAM IPC WAL engine state. | Managed by PostgreSQL engine and FastStore RAM lifecycle. |
 
 > [!NOTE]
-> **Total Log Footprint Ceiling**: Application file logging in `/var/log/ephemres/` is bounded to a maximum ceiling of **$\sim$220 MB** across all services combined (3 service logs $\times$ 60 MB + 40 MB error log), preventing disk exhaustion on lean edge or VPS instances.
+> **Total Log Footprint Ceiling**: Application file logging in `/var/log/ephemres/` is bounded to a maximum ceiling of **$\sim$280 MB** across all services combined (4 service logs $\times$ 60 MB + 40 MB error log), preventing disk exhaustion on lean edge or VPS instances.
 
 ---
 
@@ -32,8 +33,8 @@ Stream multiple platform daemons concurrently in a single terminal window:
 # Concurrently follow API and Engine daemons in real-time
 sudo journalctl -u ephemres-api -u ephemres-engine -f
 
-# Include Flow Collector daemon (v3.2.0+)
-sudo journalctl -u ephemres-api -u ephemres-engine -u ephemres-flowd -f
+# Include Flow Collector and SNMP Poller daemons (v3.3.6+)
+sudo journalctl -u ephemres-api -u ephemres-engine -u ephemres-flowd -u ephemres-snmpd -f
 ```
 
 #### 2. Filtering by Severity Level
@@ -262,12 +263,13 @@ sudo tail -n 100 /var/log/nginx/access.log | awk '{print $7, $9}'
 
 ### J. PostgreSQL Connections: Busy Pool or Too Many Clients
 Each Ephemres process keeps a pool of database connections: every API worker 10 (set in
-`ephemres-api.service`), and the engine and flowd `database.pool_size + database.max_overflow`
-(20 by default) plus one each. On top of its pool an API worker holds up to five connections
-that listen for live events, and the one worker that sends alerts two more (with Performance
-Mode on it is one per worker, but a worker goes back to five whenever FastStore is
-unreachable, so the startup check counts five). With the default 2 workers that is at most 74
-connections, against PostgreSQL's default `max_connections = 100` (3 reserved for superusers).
+`ephemres-api.service`), the engine and flowd `database.pool_size + database.max_overflow`
+(20 by default) plus one each, and `ephemres-snmpd` 5 (`EPHEMRES_PROCESS=snmpd`) plus one (6).
+On top of its pool an API worker holds up to five connections that listen for live events, and the
+one worker that sends alerts two more (with Performance Mode on it is one per worker, but a worker
+goes back to five whenever FastStore is unreachable, so the startup check counts five). With the
+default 2 workers that is at most 80 connections, against PostgreSQL's default `max_connections = 100`
+(3 reserved for superusers).
 
 * **Symptoms**:
   - At API startup the log warns `Database connection budget exceeded: ...`, naming the numbers.
@@ -282,8 +284,8 @@ connections, against PostgreSQL's default `max_connections = 100` (3 reserved fo
     slow query is holding them.
 * **Cause**:
   - **Too many clients:** the pools together exceed `max_connections`, typically after raising
-    `EPHEMRES_API_WORKERS` (three workers fit the default 100 with the engine's and flowd's
-    pools, at 89 connections; a fourth does not, at 104).
+    `EPHEMRES_API_WORKERS` (three workers fit the default 100 with the engine's, flowd's, and
+    snmpd's pools, at 95 connections; a fourth does not, at 110).
   - **Busy pool:** the pool is full of connections waiting on something else.
 * **Fix**:
   1. See who holds connections and what they wait on:
@@ -332,9 +334,9 @@ connections, against PostgreSQL's default `max_connections = 100` (3 reserved fo
      `FastStore database ... is corrupt ... but other processes still use it`. A locked file is never recreated: it is waited for.
      To recreate the files by hand, stop every service first:
      ```bash
-     sudo systemctl stop ephemres-api ephemres-engine ephemres-flowd
+     sudo systemctl stop ephemres-api ephemres-engine ephemres-flowd ephemres-snmpd
      sudo rm -f /run/ephemres/ephemres_faststore* /dev/shm/ephemres_faststore*
-     sudo systemctl start ephemres-api ephemres-engine ephemres-flowd
+     sudo systemctl start ephemres-api ephemres-engine ephemres-flowd ephemres-snmpd
      ```
 
 ### Database outages
@@ -420,7 +422,7 @@ sudo bash /opt/ephemres/deploy/restore.sh \
 Following any restoration or major incident, verify platform health across all layers:
 ```bash
 # 1. Daemon service health
-sudo systemctl status ephemres-api ephemres-engine ephemres-flowd nginx
+sudo systemctl status ephemres-api ephemres-engine ephemres-flowd ephemres-snmpd nginx
 
 # 2. REST API & schema version response
 curl -s http://127.0.0.1:8000/api/v1/health | jq .

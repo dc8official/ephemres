@@ -153,7 +153,7 @@ class SettingsUpdate(BaseModel):
     flow_sflow_port: Optional[int] = Field(default=None, ge=1, le=65535)
     flowIpfixPort: Optional[int] = Field(default=None, ge=1, le=65535)
     flow_sampling_multiplier: Optional[int] = Field(default=None, ge=1, le=MAX_FLOW_SAMPLING_MULTIPLIER)
-    flowSamplingMultiplier: Optional[int] = Field(default=None, ge=1)
+    flowSamplingMultiplier: Optional[int] = Field(default=None, ge=1, le=MAX_FLOW_SAMPLING_MULTIPLIER)
     # Route discovery (v3.3.6): traceroutes at once (1-8), and hours between scheduled re-traces
     # of each endpoint (6, 12 or 24 in the UI; the API takes 1-168).
     discovery_parallel: Optional[int] = Field(default=None, ge=1, le=8)
@@ -348,6 +348,8 @@ async def update_settings(
     session_timeout_val = payload.session_timeout
     lockout_val = payload.lockout_threshold
     alerting_val = payload.alerting_enabled
+    if alerting_val is None and payload.alertingEnabled is not None:
+        alerting_val = payload.alertingEnabled
 
     flow_ingestion_val = payload.flow_ingestion_enabled
     if flow_ingestion_val is None and payload.flowIngestionEnabled is not None:

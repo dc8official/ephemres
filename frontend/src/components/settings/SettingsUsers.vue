@@ -129,7 +129,6 @@
       class="modal-overlay" 
       v-if="showAddModal" 
       @click.self="closeAddModal"
-      @keydown="onAddModalKeydown"
     >
       <div 
         ref="addModalRef"
@@ -193,7 +192,6 @@
       class="modal-overlay"
       v-if="showEditModal"
       @click.self="closeEditModal"
-      @keydown="onEditModalKeydown"
     >
       <div
         ref="editModalRef"
@@ -260,7 +258,6 @@
       class="modal-overlay"
       v-if="showSessionsModal"
       @click.self="closeSessionsModal"
-      @keydown="onSessionsModalKeydown"
     >
       <div
         ref="sessionsModalRef"
@@ -333,7 +330,6 @@
       class="modal-overlay" 
       v-if="showResetModal" 
       @click.self="closeResetModal"
-      @keydown="onResetModalKeydown"
     >
       <div 
         ref="resetModalRef"
@@ -366,7 +362,6 @@
     <div
       class="modal-overlay"
       v-if="generatedCredential"
-      @keydown="onGeneratedModalKeydown"
     >
       <div
         ref="generatedModalRef"
@@ -409,9 +404,10 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, nextTick } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { useToast } from 'primevue/usetoast'
 import { useConfirm } from 'primevue/useconfirm'
+import { useModalDialog } from '../../composables/useModalDialog.js'
 import {
   getUsers,
   getSessionOptions,
@@ -451,13 +447,12 @@ const targetUser = ref(null)
 const resetPasswordVal = ref('')
 
 const addModalRef = ref(null)
-let addOpenerElement = null
 const resetModalRef = ref(null)
-let resetOpenerElement = null
 
 // { username, password } when the server generated a password (the form was left blank). The
 // API returns it only in that one response, so it stays on screen until the admin dismisses it.
 const generatedCredential = ref(null)
+const showGeneratedModal = computed(() => !!generatedCredential.value)
 const generatedModalRef = ref(null)
 const generatedInputRef = ref(null)
 const generatedCopied = ref(false)
@@ -467,9 +462,6 @@ function showGeneratedPassword(username, response) {
   if (!password) return
   generatedCopied.value = false
   generatedCredential.value = { username, password }
-  nextTick(() => {
-    generatedInputRef.value?.focus()
-  })
 }
 
 async function copyGeneratedPassword() {
@@ -486,11 +478,7 @@ function closeGeneratedModal() {
   generatedCredential.value = null
 }
 
-function onGeneratedModalKeydown(e) {
-  if (e.key === 'Escape') {
-    closeGeneratedModal()
-  }
-}
+useModalDialog(showGeneratedModal, closeGeneratedModal, { initialFocus: () => generatedInputRef.value })
 
 // Per-account session settings (v3.3.6). The choices come from the API
 // (GET /users/session-options) so the form offers exactly what the server accepts; these are
@@ -561,60 +549,37 @@ const userForm = reactive({
 })
 
 function openAddUserModal() {
-  addOpenerElement = document.activeElement
   userForm.username = ''
   userForm.password = ''
   userForm.role = 'VIEWER'
   userForm.session_idle_minutes = defaultIdle('VIEWER')
   userForm.max_sessions = sessionOptions.value.max_sessions.default
   showAddModal.value = true
-  nextTick(() => {
-    addModalRef.value?.querySelector('input')?.focus()
-  })
 }
 
 function closeAddModal() {
   showAddModal.value = false
-  nextTick(() => {
-    addOpenerElement?.focus()
-  })
 }
 
-function onAddModalKeydown(e) {
-  if (e.key === 'Escape') {
-    closeAddModal()
-  }
-}
+useModalDialog(showAddModal, closeAddModal)
 
 const showEditModal = ref(false)
 const editModalRef = ref(null)
-let editOpenerElement = null
 const editForm = reactive({ role: 'VIEWER', session_idle_minutes: 120, max_sessions: 2 })
 
 function openEditModal(u) {
-  editOpenerElement = document.activeElement
   targetUser.value = u
   editForm.role = u.role
   editForm.session_idle_minutes = u.session_idle_minutes ?? defaultIdle(u.role)
   editForm.max_sessions = u.max_sessions ?? sessionOptions.value.max_sessions.default
   showEditModal.value = true
-  nextTick(() => {
-    editModalRef.value?.querySelector('select:not([disabled])')?.focus()
-  })
 }
 
 function closeEditModal() {
   showEditModal.value = false
-  nextTick(() => {
-    editOpenerElement?.focus()
-  })
 }
 
-function onEditModalKeydown(e) {
-  if (e.key === 'Escape') {
-    closeEditModal()
-  }
-}
+useModalDialog(showEditModal, closeEditModal)
 
 async function saveEditUser() {
   const u = targetUser.value
@@ -657,7 +622,6 @@ async function saveEditUser() {
 // --- Sessions dialog ---------------------------------------------------------------------
 const showSessionsModal = ref(false)
 const sessionsModalRef = ref(null)
-let sessionsOpenerElement = null
 const sessions = ref([])
 const sessionsLoading = ref(false)
 const sessionEnding = ref(null)
@@ -682,31 +646,20 @@ async function loadSessions() {
 }
 
 function openSessionsModal(u) {
-  sessionsOpenerElement = document.activeElement
   targetUser.value = u
   sessions.value = []
   confirmingEndAll.value = false
   showSessionsModal.value = true
   loadSessions()
-  nextTick(() => {
-    sessionsModalRef.value?.focus()
-  })
 }
 
 function closeSessionsModal() {
   showSessionsModal.value = false
   // Counts in the table may have changed (ended here, or sessions timed out meanwhile).
   fetchUsersList()
-  nextTick(() => {
-    sessionsOpenerElement?.focus()
-  })
 }
 
-function onSessionsModalKeydown(e) {
-  if (e.key === 'Escape') {
-    closeSessionsModal()
-  }
-}
+useModalDialog(showSessionsModal, closeSessionsModal)
 
 async function endOneSession(sess) {
   sessionEnding.value = sess.id
@@ -799,27 +752,16 @@ function formatUntil(iso) {
 }
 
 function openResetPasswordModal(u) {
-  resetOpenerElement = document.activeElement
   targetUser.value = u
   resetPasswordVal.value = ''
   showResetModal.value = true
-  nextTick(() => {
-    resetModalRef.value?.querySelector('input')?.focus()
-  })
 }
 
 function closeResetModal() {
   showResetModal.value = false
-  nextTick(() => {
-    resetOpenerElement?.focus()
-  })
 }
 
-function onResetModalKeydown(e) {
-  if (e.key === 'Escape') {
-    closeResetModal()
-  }
-}
+useModalDialog(showResetModal, closeResetModal)
 
 async function fetchUsersList() {
   usersLoading.value = true

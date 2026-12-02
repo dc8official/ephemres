@@ -119,7 +119,7 @@ At the bedrock of Ephemres v3.3.6 is **Layer 0 (`backend/app/core/`)** — 12 sp
 | **`app.core.schema`** | Pure-Stdlib Type Validation & Serialization | Replaces `pydantic`. Implements `SchemaModel`, `Field`, `validator`, `field_validator`, `model_validator`, `ConfigDict`, and `to_camel` using stdlib `typing`, `inspect`, and `re`. Every field refuses a NUL character in a string and an integer outside 64 bits (v3.3.6). |
 | **`app.core.faststore`** | In-RAM High-Performance Cache & Message Bus | Replaces `redis-server` and `redis-py`. Pure-stdlib in-RAM `/run/ephemres` (`/dev/shm` fallback) SQLite WAL engine with `RLock` isolation. Implements Key-Value with expiry, Sets, Sorted Sets (ZSET), Streams (`XADD` with `maxlen` trimming, `XREADGROUP`, `XACK`), and Pub/Sub. Commands nothing used were removed (the module header lists them and what to use instead). |
 | **`app.core.migrator`** | Native Async Database Migration Engine | Replaces `alembic` and `psycopg2-binary`. Direct PostgreSQL DDL compilation executing revisions `0001` through `0028` over `asyncpg`, recording executed versions in the `alembic_version` state table. |
-| **`app.core.crypto`** | Secret Encryption Engine | Replaces `cryptography` for secrets at rest. AES-256-GCM encryption of alert-channel credentials (`ENC:v1:` envelope) with pure-Python HKDF-SHA256 key derivation and legacy-salt fallback decryption. The AES-GCM primitive is called through `ctypes` from the system OpenSSL `libcrypto` (already required by Python's `ssl`/`hashlib`); no Python package is involved. Since v3.3.6 the `ctypes` binding itself lives in `app.core.libcrypto`, which imports no configuration, so the standalone SNMP survey (`monitoring/snmp`) can use it too, for SNMPv3 AES-128-CFB and DES-CBC. Password hashing is separate: scrypt (`hashlib.scrypt`, `$scrypt$n=131072,r=8,p=1$`, constant-time `hmac.compare_digest`) lives in `app.services.auth_service.ScryptPasswordHasher`, replacing `argon2-cffi`. |
+| **`app.core.crypto`** | Secret Encryption Engine | Replaces `cryptography` for secrets at rest. AES-256-GCM encryption of alert-channel and SNMP credentials (`ENC:v1:` envelope) with pure-Python HKDF-SHA256 key derivation and legacy-salt fallback decryption. The AES-GCM primitive is called through `ctypes` from the system OpenSSL `libcrypto` (already required by Python's `ssl`/`hashlib`); no Python package is involved. Since v3.3.6 the `ctypes` binding itself lives in `app.core.libcrypto`, which imports no configuration, so the standalone SNMP survey (`monitoring/snmp`) can use it too, for SNMPv3 `AES-128-CFB`, `AES-192-CFB`, `AES-256-CFB`, `DES-CBC`, and `3DES-CBC`. Password hashing is separate: scrypt (`hashlib.scrypt`, `$scrypt$n=131072,r=8,p=1$`, constant-time `hmac.compare_digest`) lives in `app.services.auth_service.ScryptPasswordHasher`, replacing `argon2-cffi`. |
 | **`app.core.restore`** | Cross-Version Database Backup Restore Engine | Schema-reconciling restore engine reconciling TimescaleDB chunk remapping, missing columns, and password hash upgrades across `v3.1.35s`, `v3.3.0`, `v3.3.1n`, and `v3.3.2v+`. |
 | **`app.core.http_client`** | Socket-Level SSRF-Immune HTTP Client | Replaces `httpx`. Asynchronous raw socket HTTP/1.1 client (`asyncio.open_connection`, `ssl`) performing pre-connection DNS validation against RFC 1918, RFC 3927 (cloud metadata `169.254.169.254`), and loopback IPs. |
 | **`app.core.netlink`** | Pure Linux Kernel RTNETLINK Engine | Replaces `psutil`. Pure Linux kernel Netlink binary parser (`AF_NETLINK`, `NETLINK_ROUTE`, `RTM_GETADDR`) and `/proc` stat readers for asynchronous interface and system telemetry. |
@@ -186,17 +186,18 @@ flowchart TD
         RCA["RCA Topology & Inference Engine"]
     end
 
-    subgraph Flow_Ingestion["Flow Telemetry Ingestion (ephemres-flowd)"]
-        FLOWD["Flow Collector Daemon (UDP 2055 / 4739)"]
+    subgraph Flow_Ingestion["Flow & SNMP Telemetry Ingestion (ephemres-flowd & ephemres-snmpd)"]
+        FLOWD["Flow Collector Daemon (UDP 2055 / 4739 / 6343)"]
         CORR["Dual-Role O(1) Correlator"]
         AGG["In-Memory 1-Minute Aggregator"]
+        SNMPD["SNMP Poller Daemon (Outbound UDP 161)"]
         FLOWD --> CORR
         CORR --> AGG
     end
 
     subgraph Database_Layer["PostgreSQL & TimescaleDB"]
         DB[("PostgreSQL 14+ with TimescaleDB")]
-        HT[("Hypertables (Metrics & Flow Rollups)")]
+        HT[("Hypertables (Metrics & Flow/SNMP Rollups)")]
         CAG[("Continuous Aggregates (Hourly & Daily)")]
         DB --> HT
         DB --> CAG
@@ -218,6 +219,8 @@ flowchart TD
 
     FLOWD --> REPO
     AGG --> DB
+    SNMPD --> DB
+    SNMPD --> MGR
 ```
 
 ---
@@ -292,12 +295,14 @@ flowchart TD
         R1["Cisco / Juniper / Mikrotik / pfSense / Linux"]
         R1 -->|NetFlow v5/v9 (UDP 2055)| UDP_2055["UDP Port 2055"]
         R1 -->|IPFIX (UDP 4739)| UDP_4739["UDP Port 4739"]
+        R1 -->|sFlow v5 (UDP 6343)| UDP_6343["UDP Port 6343"]
     end
 
     subgraph Ingestion_Daemon["Autonomous Daemon: ephemres-flowd"]
         SO_RCV["4MB Kernel Socket Buffer (SO_RCVBUF)"]
         UDP_2055 --> SO_RCV
         UDP_4739 --> SO_RCV
+        UDP_6343 --> SO_RCV
 
         DECODER["Zero-Allocation Binary Parser (struct.unpack_from)"]
         SO_RCV --> DECODER
@@ -325,18 +330,17 @@ flowchart TD
         NORM --> ACC
     end
 
-    subgraph Storage_Tiers["4-Tier Hierarchical Storage Lifecycle"]
+    subgraph Storage_Tiers["Hierarchical Storage Lifecycle"]
         ACC -->|Flush every 10s| TIER2["Tier 2: TimescaleDB flow_minute_rollups (90d Retention)"]
         TIER2 -.->|After 1 Day| TIER2_COMP["TimescaleDB Columnar Compression (85%+ Savings)"]
         
-        TIER2 -->|Continuous Aggregate| TIER3["Tier 3: flow_hourly_rollups (30d Retention)"]
+        TIER2 -->|Continuous Aggregate| TIER3["Tier 3: flow_hourly_rollups & flow_conversation_hourly_rollups"]
         TIER3 -->|Continuous Aggregate| TIER4["Tier 4: flow_daily_rollups (365d Retention)"]
     end
 
     subgraph UI_API["Operator Presentation Layer"]
         API["Native Bandwidth Router (/api/v1/bandwidth/*)"]
-        TIER1 -.->|Forensic Top-Talkers| API
-        TIER2 -->|Traffic Series & App Mix| API
+        TIER2 -->|Traffic Series, App Mix & Conversations| API
         TIER3 -->|Multi-Day Trends| API
         TIER4 -->|Annual Capacity Planning| API
         UNMATCHED -.->|Discovery Banner| API

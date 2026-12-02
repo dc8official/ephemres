@@ -128,7 +128,7 @@ def _decode_ipv6(pkt: bytes) -> Optional[Dict[str, Any]]:
         "src_ip": socket.inet_ntop(socket.AF_INET6, pkt[8:24]),
         "dst_ip": socket.inet_ntop(socket.AF_INET6, pkt[24:40]),
         "protocol": next_header, "tos": ((pkt[0] & 0x0F) << 4) | (pkt[1] >> 4),
-        "ip_length": payload_length + 40,
+        "ip_length": (payload_length + 40) if payload_length else 0,
         "src_port": src_port, "dst_port": dst_port, "tcp_flags": flags,
     }
 

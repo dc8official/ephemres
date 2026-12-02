@@ -1,9 +1,9 @@
-# Ephemres v3.3.5 — Disaster Recovery & Database Restoration Runbook
+# Ephemres v3.3.6 — Disaster Recovery & Database Restoration Runbook
 
-This runbook describes the standard operating procedures for restoring the Ephemres database and platform configuration from timestamped backup archives across current (`v3.3.5`, `v3.3.2v`), Long-Term Support (`v3.3.0`), and legacy (`v3.1.35s`, `v3.2.0`, `v3.3.1n`) releases.
+This runbook describes the standard operating procedures for restoring the Ephemres database and platform configuration from timestamped backup archives across current (`v3.3.6`, `v3.3.5`, `v3.3.2v`), Long-Term Support (`v3.3.0`), and legacy (`v3.1.35s`, `v3.2.0`, `v3.3.1n`) releases.
 
 > [!NOTE]
-> **Version Support Policy**: `v3.3.5` is the active current standard, `v3.3.2v` remains supported (upgrade to `v3.3.5` recommended), and `v3.3.0` is the supported Enterprise LTS track. `v3.1.35s` has reached End of Support; `app.core.restore` continues to read `v3.1.35s` backups so operators can migrate directly to `v3.3.0` or `v3.3.5`.
+> **Version Support Policy**: `v3.3.6` is the active current standard, `v3.3.5` and `v3.3.2v` remain supported (upgrade to `v3.3.6` recommended), and `v3.3.0` is the supported Enterprise LTS track. `v3.1.35s` has reached End of Support; `app.core.restore` continues to read `v3.1.35s` backups so operators can migrate directly to `v3.3.0` or `v3.3.6`.
 
 ---
 
@@ -74,7 +74,7 @@ sudo bash /opt/ephemres/deploy/restore.sh [BACKUP_FILE] [OPTIONS]
 sudo bash /opt/ephemres/deploy/restore.sh --backup-file /var/backups/ephemres/ephemres_backup_20261015_120000.sql
 
 # 2. Verify platform service status
-sudo systemctl status ephemres-api ephemres-engine ephemres-flowd
+sudo systemctl status ephemres-api ephemres-engine ephemres-flowd ephemres-snmpd
 
 # 3. Log into the web interface
 # URL: http://<server-ip>/
@@ -83,29 +83,29 @@ sudo systemctl status ephemres-api ephemres-engine ephemres-flowd
 # Note: You will be prompted to choose a new permanent password immediately upon login.
 ```
 
-### What `app.core.restore` Executes Automatically:
-1. **Daemon Quiescence:** Temporarily halts `ephemres-api`, `ephemres-engine`, and `ephemres-flowd` to prevent concurrent write collisions and stale session cache hits.
+### What `app.core.restore` and `restore.sh` Execute Automatically:
+1. **Daemon Quiescence:** `restore.sh` temporarily halts `ephemres-api`, `ephemres-engine`, `ephemres-flowd`, and `ephemres-snmpd` to prevent concurrent write collisions and stale session cache hits.
 2. **Schema Introspection:** Inspects the live PostgreSQL `information_schema` on the target database.
-3. **Hypertable Re-mapping:** Translates internal `_hyper_*_chunk` COPY blocks directly into the parent hypertable targets (`public.endpoint_events`, `public.endpoint_probe_samples`, `public.flow_minute_rollups`, `public.flow_interface_minute_rollups`).
+3. **Hypertable Re-mapping:** Translates internal `_hyper_*_chunk` COPY blocks directly into the parent hypertable targets (`public.endpoint_events`, `public.endpoint_probe_samples`, `public.flow_minute_rollups`, `public.flow_interface_minute_rollups`, `public.snmp_interface_minute_rollups`).
 4. **Column Intersection:** Dynamically intersects backup dump column lists with target table schemas, safely loading available fields while applying database defaults for missing columns.
 5. **Credential Migration:**
    - `admin` with `--admin-password` given (or typed at the prompt): password set to that value with `must_change_password = TRUE`, whatever hash the backup holds. If the backup has no `admin` row, the existing `admin` account in the target database is updated instead.
    - `admin` without a password: a backed-up `$scrypt$` password is kept unchanged. A legacy (pre-`v3.3.2v`, non-scrypt) admin hash is replaced with a random temporary password, recorded in the report below.
    - Every other account with a legacy (non-`$scrypt$`) hash: assigned a random temporary password with `must_change_password = TRUE`. Accounts that already have `$scrypt$` hashes keep their backed-up passwords.
    - Temporary passwords are written to a root-only (`0600`) report, `/opt/ephemres/legacy_password_resets.txt` (override with `EPHEMRES_RESET_REPORT`). The restore summary prints its path and states which of the admin cases above applied. Distribute the passwords securely, then delete the file.
-6. **Continuous Aggregate Rebuild:** Refreshes `flow_hourly_rollups`, `flow_daily_rollups`, `endpoint_probe_hourly` and the node baselines over the whole restored history; their policies only look back 3, 7, 3 and 28 days. Aggregates are rebuilt from the restored source rows, so history older than a source's retention (minute flows 90 days, interface minutes 7 days, probe samples 30 days) is not restored into `flow_daily_rollups`, `flow_interface_hourly_rollups` or `endpoint_probe_hourly`.
-7. **In-RAM Storage Flush:** Removes any stale FastStore WAL / IPC shared-memory files (`/dev/shm/ephemres_faststore*`).
-8. **Daemon Resumption:** Restarts API and engine daemons, also when the restore failed, so the platform does not stay down.
+6. **Continuous Aggregate Rebuild:** Refreshes every TimescaleDB continuous aggregate discovered on the target (`flow_hourly_rollups`, `flow_daily_rollups`, `flow_conversation_hourly_rollups`, `flow_interface_hourly_rollups`, `snmp_interface_hourly_rollups`, `endpoint_probe_hourly`, and the node baselines) over the whole restored history; their automatic refresh policies only look back 29, 60, 29, 6, 6, 31, and 28 days. Aggregates are rebuilt from the restored source rows, so history older than a source's retention (minute flows 90 days, interface/SNMP minutes 7 days, probe samples 30 days) is not restored into `flow_daily_rollups`, `flow_interface_hourly_rollups`, `snmp_interface_hourly_rollups`, or `endpoint_probe_hourly`.
+7. **In-RAM Storage Flush:** `restore.sh` removes any stale FastStore WAL / IPC shared-memory files (`/run/ephemres/ephemres_faststore*` and `/dev/shm/ephemres_faststore*`).
+8. **Daemon Resumption:** `restore.sh` restarts `ephemres-api`, `ephemres-engine`, and (when enabled) `ephemres-flowd` and `ephemres-snmpd` — also when the restore failed, so the platform does not stay down.
 
 ---
 
 ## 4. Workflow B: Clean Database Rebuild & Same-Version Manual Restore
 
-Use this workflow only if performing a clean manual rebuild or restoring a backup generated from the identical `v3.3.5` release.
+Use this workflow only if performing a clean manual rebuild or restoring a backup generated from the identical `v3.3.6` release.
 
 ### Step 1: Stop Services
 ```bash
-sudo systemctl stop ephemres-engine ephemres-api ephemres-flowd
+sudo systemctl stop ephemres-engine ephemres-api ephemres-flowd ephemres-snmpd
 ```
 
 ### Step 2: Load Environment Credentials
@@ -152,13 +152,14 @@ unset EPHEMRES_RESTORE_ADMIN_PASSWORD
 
 ### Step 6: Clear FastStore In-RAM Shared Memory
 ```bash
-rm -f /dev/shm/ephemres_faststore*
+sudo rm -f /run/ephemres/ephemres_faststore* /dev/shm/ephemres_faststore*
 ```
 
 ### Step 7: Restart Ephemres Daemons
 ```bash
 sudo systemctl restart ephemres-api ephemres-engine
 sudo systemctl is-enabled ephemres-flowd &>/dev/null && sudo systemctl restart ephemres-flowd || true
+sudo systemctl is-enabled ephemres-snmpd &>/dev/null && sudo systemctl restart ephemres-snmpd || true
 ```
 
 ### Step 8: Verify Service Health
@@ -170,7 +171,10 @@ curl -s http://127.0.0.1:8000/api/v1/version | jq .
 Expected output:
 ```json
 {
-  "status": "ok",
-  "version": "3.3.5"
+  "status": "success",
+  "data": {
+    "version": "3.3.6",
+    "platform": "Ephemres v3.3.6"
+  }
 }
 ```

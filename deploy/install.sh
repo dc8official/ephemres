@@ -667,11 +667,13 @@ else
     echo "  systemctl status ephemres-api"
     echo "  systemctl status ephemres-engine"
     echo "  systemctl status ephemres-flowd"
+    echo "  systemctl status ephemres-snmpd"
     echo ""
     echo "  Logs:"
     echo "  journalctl -u ephemres-api -f"
     echo "  journalctl -u ephemres-engine -f"
     echo "  journalctl -u ephemres-flowd -f"
+    echo "  journalctl -u ephemres-snmpd -f"
     echo ""
 fi
 echo "========================================================"

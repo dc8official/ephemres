@@ -58,6 +58,7 @@ _worker: "asyncio.Task | None" = None
 # and a to_thread call waited 8 s. gethostbyaddr cannot be interrupted, so a slow resolver
 # still holds these threads; now it holds nothing else.
 _dns_pool: "concurrent.futures.ThreadPoolExecutor | None" = None
+_bg_tasks: "set[asyncio.Task]" = set()
 
 
 def _table_changed() -> bool:
@@ -241,7 +242,9 @@ async def _resolve_forever(queue: "asyncio.Queue[str]") -> None:
 
     while True:
         address = await queue.get()
-        loop.create_task(one(address))
+        task = loop.create_task(one(address))
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
 
 
 def reset_for_tests() -> None:

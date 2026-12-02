@@ -292,3 +292,16 @@ def test_the_sampling_multiplier_has_an_upper_bound():
     assert resolve({"flow_sampling_multiplier": "1000"}).flow_sampling_multiplier == 1000
     # A value saved before the bound existed: the default, not the stored number.
     assert resolve({"flow_sampling_multiplier": "5000000"}).flow_sampling_multiplier == resolve({}).flow_sampling_multiplier
+
+
+def test_settings_update_camel_case_consistency():
+    import pytest
+    from app.core.schema import ValidationError
+    from app.routers.settings import SettingsUpdate
+    from app.services.runtime_settings import MAX_FLOW_SAMPLING_MULTIPLIER
+
+    with pytest.raises(ValidationError):
+        SettingsUpdate(flowSamplingMultiplier=MAX_FLOW_SAMPLING_MULTIPLIER + 1)
+
+    p = SettingsUpdate(alertingEnabled=False)
+    assert p.alertingEnabled is False

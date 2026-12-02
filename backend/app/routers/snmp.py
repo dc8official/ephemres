@@ -137,7 +137,10 @@ async def test_credentials(request: TestRequest, user: dict = Depends(require_ad
     """Surveys one address with a stored or an unsaved set and returns what it answered."""
     from monitoring.snmp.survey import _jsonable, render_text, run_survey
 
-    if request.credential_id:
+    if request.credential_id and request.credential:
+        base = await creds_service.require_set(db, request.credential_id)
+        cred = creds_service.merge_for_test(base, request.credential.fields(), request.credential.secrets())
+    elif request.credential_id:
         cred = await creds_service.require_set(db, request.credential_id)
     elif request.credential:
         fields = request.credential.fields()
@@ -149,6 +152,8 @@ async def test_credentials(request: TestRequest, user: dict = Depends(require_ad
     if not address:
         raise HTTPException(status_code=422, detail="Enter the device's address.")
     _rate_limit()
+    # End the read transaction before slow network I/O so the pool connection is not held open.
+    await db.rollback()
     report = await run_survey(address, cred.client_credentials(), port=cred.port, timeout=cred.timeout_ms / 1000,
                               retries=cred.retries, interval=TEST_INTERVAL_SECONDS)
     await _audit(db, user, "SNMP:TEST", cred.id, {"address": address, "set": cred.name, "ok": bool(report.get("ok"))})

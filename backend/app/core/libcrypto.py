@@ -99,6 +99,13 @@ _CIPHERS = {
                          ("des-ede3-cbc", "EVP_des_ede3_cbc"))
     if hasattr(libcrypto, symbol)
 }
+_CIPHER_SIZES = {
+    "aes-128-cfb": (16, 16),
+    "aes-192-cfb": (24, 16),
+    "aes-256-cfb": (32, 16),
+    "des-cbc": (8, 8),
+    "des-ede3-cbc": (24, 8),
+}
 _legacy_tried = False
 
 
@@ -119,6 +126,9 @@ def cipher(name: str, key: bytes, iv: bytes, data: bytes, encrypt: bool) -> byte
     """One-shot encrypt or decrypt without padding (SNMP pads DES itself; CFB needs none)."""
     if name not in _CIPHERS:
         raise CipherError(f"{name} is not available in this OpenSSL")
+    key_len, iv_len = _CIPHER_SIZES[name]
+    if len(key) != key_len or len(iv) != iv_len:
+        raise CipherError(f"{name} requires {key_len}-byte key and {iv_len}-byte IV")
     if name == "des-cbc":
         _load_legacy_provider()
     ctx = libcrypto.EVP_CIPHER_CTX_new()

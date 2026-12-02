@@ -62,8 +62,14 @@
 
     <main id="main-content" class="app-main" tabindex="-1">
       <!-- The API refuses every call until a forced password change is done, so the page
-           behind the modal mounts (and loads its data) only afterwards. -->
-      <RouterView v-if="!displayPasswordModal" />
+           behind the modal mounts (and loads its data) only afterwards. Key EndpointDetail by
+           :id so navigating between monitored LLDP/CDP neighbours reloads the view. -->
+      <RouterView v-if="!displayPasswordModal" v-slot="{ Component, route: currentRoute }">
+        <component
+          :is="Component"
+          :key="currentRoute.name === 'EndpointDetail' ? currentRoute.params.id : currentRoute.name"
+        />
+      </RouterView>
     </main>
 
     <!-- Forced Password Change Modal -->
@@ -310,13 +316,17 @@ async function executeChangePassword() {
 }
 
 async function handleLogout() {
-  try { 
-    await logout() 
+  // Navigate first so onBeforeRouteLeave guards (e.g. unsaved Settings) can cancel before we
+  // invalidate the server session.
+  const failure = await router.push({ path: '/login', query: { logout: '1' } })
+  if (failure) return
+  try {
+    await logout()
   } catch (err) {
     console.error('Logout error:', err)
   }
   clearUserState()
-  router.push('/login')
+  router.replace('/login')
 }
 </script>
 

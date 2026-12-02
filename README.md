@@ -13,7 +13,7 @@ Beginning in **Version 3.3.2.v** and expanded in **Versions 3.3.5 and 3.3.6**, E
 ```
 ┌────────────────────────────────────────────────────────────────────────────────┐
 │                           Ephemres Application Layer                           │
-│     Active ICMP Poller  •  Passive Flow Daemon (flowd)  •  REST & SSE API      │
+│   Active ICMP Poller • Flow Daemon (flowd) • SNMP Poller (snmpd) • REST/SSE  │
 └───────────────────────────────────────┬────────────────────────────────────────┘
                                         │
 ┌───────────────────────────────────────▼────────────────────────────────────────┐
@@ -159,7 +159,7 @@ sudo bash ~/ephemres-v3.3.6/deploy/upgrade.sh
 sudo EPHEMRES_BRANCH=v3.3.7 bash /opt/ephemres/deploy/upgrade.sh
 ```
 
-`upgrade.sh` fetches the code itself: run from a git checkout it pulls that checkout (branch from `EPHEMRES_BRANCH`, else the checkout's current branch); run from a copy without `.git` it shallow-clones the release branch from GitHub into a staging directory. See the [Deployment guide](docs/deployment.md#3-upgrading-to-version-336-zero-historical-data-loss) for the full runbook, including the one line to add to an existing nginx site (the Content-Security-Policy header).
+`upgrade.sh` fetches the code itself: run from a git checkout it pulls that checkout (branch from `EPHEMRES_BRANCH`, else the checkout's current branch); run from a copy without `.git` it shallow-clones the release branch from GitHub into a staging directory. See the [Deployment guide](docs/deployment.md#3-upgrading-to-version-336-zero-historical-data-loss) for the full runbook, including `Content-Security-Policy` handling on existing nginx sites.
 
 The upgrade utility automatically:
 1. **Pre-Upgrade Backup:** Dumps a timestamped PostgreSQL SQL backup to `/var/backups/ephemres/`.
@@ -167,7 +167,7 @@ The upgrade utility automatically:
 3. **Synchronizes Dependencies:** Installs the six pinned, hash-checked packages in `backend/requirements.lock` (`uvicorn` with `httptools` and `uvloop`, and `asyncpg`) and removes the unused packages older releases installed with `uvicorn[standard]`.
 4. **Compiles Frontend:** Builds production Vue 3 assets via Vite.
 5. **Executes Native Migrations:** Runs `migrator.py` applying forward schema migrations (`0001`–`0028`) while preserving all historical telemetry and continuous aggregates.
-6. **Restarts Services:** Reloads `ephemres-api` and `ephemres-engine` under systemd, plus `ephemres-flowd` when flow ingestion is enabled.
+6. **Restarts Services:** Reloads `ephemres-api`, `ephemres-engine`, and `ephemres-snmpd` under systemd, plus `ephemres-flowd` when flow ingestion is enabled.
 7. **Health Verification:** Confirms `/api/v1/version` and `/api/v1/health` report services are healthy.
 
 ---

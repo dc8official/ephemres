@@ -242,16 +242,21 @@ class TelemetryRelay:
         self._rebuild_task = asyncio.create_task(self._rebuild_topology_soon())
 
     async def _rebuild_topology_soon(self) -> None:
-        await asyncio.sleep(self.TOPOLOGY_REBUILD_DELAY)
-        reasons, self._rebuild_reasons = self._rebuild_reasons, set()
-        try:
-            async with AsyncSessionLocal() as session:
-                await topology_manager.full_rebuild(session)
-        except Exception as exc:
-            logger.warning("Topology rebuild after a route change failed: %s", exc)
-        # FLEET_DISCOVERY_COMPLETED wins: the map ends its "discovering" indicator on it.
-        reason = "FLEET_DISCOVERY_COMPLETED" if "FLEET_DISCOVERY_COMPLETED" in reasons else sorted(reasons)[0]
-        await broadcast_sse_event("TOPOLOGY_UPDATED", {"reason": reason})
+        while True:
+            await asyncio.sleep(self.TOPOLOGY_REBUILD_DELAY)
+            reasons, self._rebuild_reasons = self._rebuild_reasons, set()
+            if not reasons:
+                break
+            try:
+                async with AsyncSessionLocal() as session:
+                    await topology_manager.full_rebuild(session)
+            except Exception as exc:
+                logger.warning("Topology rebuild after a route change failed: %s", exc)
+            # FLEET_DISCOVERY_COMPLETED wins: the map ends its "discovering" indicator on it.
+            reason = "FLEET_DISCOVERY_COMPLETED" if "FLEET_DISCOVERY_COMPLETED" in reasons else sorted(reasons)[0]
+            await broadcast_sse_event("TOPOLOGY_UPDATED", {"reason": reason})
+            if not self._rebuild_reasons:
+                break
 
     async def _maybe_trace_dependents(
         self, endpoint_id: str, new_state: str, ip_address: Optional[str], delay: Optional[float] = None

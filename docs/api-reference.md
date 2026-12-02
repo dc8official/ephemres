@@ -121,8 +121,8 @@ Lists monitored endpoints with their current state, 24-hour uptime, and latest R
   ```
   When paginated, `meta.total` is the number of endpoints matching the filter across all pages and `total_pages = ceil(total / page_size)`. Without pagination, `meta` describes the full list (`page` = 1, `total_pages` = 1).
 
-### `POST /endpoints`
-Onboards a new endpoint for ICMP monitoring.
+### `POST /endpoints` (admin)
+Onboards a new endpoint for ICMP monitoring (requires `Admin` role).
 - **Request Body:**
   ```json
   {
@@ -186,13 +186,13 @@ Body `{ "pinned": false }`: the current path becomes the normal one now; with `t
 #### `DELETE /endpoints/{id}/route/pin` (admin)
 Unpins the normal path; it follows the current one again after 24 hours. `404` when not pinned. Audited as `ENDPOINT:UNPIN_NORMAL_PATH`.
 
-### `PATCH /endpoints/{id}`
-Updates configuration flags or properties for an endpoint. Synchronizes changes directly with the in-memory `EndpointRegistry` and flow correlator routing table.
+### `PATCH /endpoints/{id}` (admin)
+Updates configuration flags or properties for an endpoint (requires `Admin` role). Synchronizes changes directly with the in-memory `EndpointRegistry` and flow correlator routing table.
 - **Request Body:** Accepts any subset of: `hostname`, `device_type`, `location`, `description`, `monitoring_enabled`, `allow_incident_trace`, `allow_topology_discovery`, `enable_rca`, `enable_scheduled_discovery`, `is_l2_segment`, `flow_exporter_ips` (array of IP strings), `flow_interface_aliases` (object mapping `ifIndex` to a label, e.g. `{"1": "WAN-Fiber"}`), `manual_parent_id` (UUID or `null`), and `endpoint_status` (`ACTIVE` or `DISABLED`). `snmp_credential_id` (v3.3.6): an SNMP credential set's id, or `null` to stop SNMP polling (`400` if the set does not exist); also accepted by `POST /endpoints` and returned by `GET /endpoints/{id}`.
 - `ip_address` cannot be changed after creation; delete and re-create the endpoint instead.
 
-### `DELETE /endpoints/{id}`
-Removes an endpoint from monitoring and deregisters it from the polling engine.
+### `DELETE /endpoints/{id}` (admin)
+Removes an endpoint from monitoring and deregisters it from the polling engine (requires `Admin` role).
 
 ---
 
@@ -331,7 +331,7 @@ Creates a new notification channel. Credentials and webhook URLs are encrypted a
 - **Filtering Fields:**
   - `endpoint_ids` (array of UUID strings, default `[]`): Restricts delivery to specific endpoints. If empty, all endpoints are included.
   - `subnet_filters` (array of CIDR strings, default `[]`): Restricts delivery to endpoints whose IP addresses match the specified CIDR subnets (e.g. `["10.0.0.0/16"]`).
-  - `severity_filters` (array of strings, default `["DOWN", "RECOVERED"]`): Matched against the event's operational state. Effective values are `"DOWN"` and `"RECOVERED"` (or its synonym `"UP"`); detailed states such as `UP-UNSTABLE` are not matched separately.
+  - `severity_filters` (array of strings, default `["DOWN", "RECOVERED"]`): Matched against state changes (`"DOWN"`, `"RECOVERED"`, or its synonym `"UP"`), traffic alerts (`"TRAFFIC_HIGH"`, `"TRAFFIC_NORMAL"`, `"TRAFFIC_SILENT"`, `"TRAFFIC_RESUMED"`), and SNMP WAN link alerts (`"LINK_DOWN"`, `"LINK_UP"`). Detailed states such as `UP-UNSTABLE` are not matched separately; opt-in traffic and link severities are only delivered to channels that list them explicitly.
 
 ### `GET /alerts/channels/{id}`
 Retrieves channel details by ID with masked secrets.
@@ -371,25 +371,28 @@ Retrieves paginated delivery audit logs across all channels.
 Manage global runtime parameters and daemon operation modes.
 
 ### `GET /settings`
-Retrieves the active system configuration from the database. The alerting and flow fields are also returned in camelCase; the other fields are snake_case only.
+Retrieves the active system configuration from the database. All fields are returned in camelCase:
 - **Response:**
   ```json
   {
-    "performance_mode": true,
-    "l2_auto_bypass": true,
-    "session_timeout": 120,
-    "lockout_threshold": 5,
-    "alerting_enabled": true,
+    "performanceMode": true,
+    "l2AutoBypass": true,
+    "sessionTimeout": 120,
+    "lockoutThreshold": 5,
     "alertingEnabled": true,
-    "flow_ingestion_enabled": true,
     "flowIngestionEnabled": true,
-    "flow_netflow_port": 2055,
     "flowNetflowPort": 2055,
-    "flow_ipfix_port": 4739,
-    "flow_sflow_port": 6343,
     "flowIpfixPort": 4739,
-    "flow_sampling_multiplier": 1,
-    "flowSamplingMultiplier": 1
+    "flowSflowPort": 6343,
+    "flowSamplingMultiplier": 1,
+    "discoveryParallel": 2,
+    "rediscoveryHours": 24,
+    "discoveryPerRouter": 3,
+    "trafficAlertsEnabled": false,
+    "trafficAlertThresholdPct": 80,
+    "trafficAlertMinutes": 15,
+    "snmpEnabled": false,
+    "snmpPollSeconds": 60
   }
   ```
 
@@ -442,10 +445,10 @@ Retrieves corporate organization profile and report branding settings. Available
   {
     "status": "success",
     "data": {
-      "company_name": "Acme Corporation",
+      "companyName": "Acme Corporation",
       "department": "Network Operations Center (NOC)",
-      "logo_data": "data:image/png;base64,...",
-      "report_footer": "Confidential — Internal Network Infrastructure Audit"
+      "logoData": "data:image/png;base64,...",
+      "reportFooter": "Confidential — Internal Network Infrastructure Audit"
     }
   }
   ```
@@ -477,7 +480,7 @@ Credential sets for ephemres-snmpd and what it learned per endpoint. Secrets (`c
 - `DELETE /snmp/credentials/{id}` (admin): `{ "endpoints_turned_off": n }`; those endpoints are no longer polled.
 - `POST /snmp/test` (admin, at most 6 a minute per API worker): `{ "address": "10.20.0.1", "credential_id": "…" }` or `{ "address": "…", "credential": { …fields as in POST… } }` to test before saving. Runs the device survey (a few seconds) and answers `{ ok, error, text, findings, profile, interfaces, system }`.
 - `GET /snmp/endpoints/{id}` (any signed-in user): `{ credential_id, credential_name, state: { status (pending, ok, partial, no_reply, auth_failed, error), last_error, last_poll_at, last_ok_at, last_probe_at, probe_requested_at, last_reboot_at, sys_uptime, inventory_at, profile }, interfaces: [{ if_index, if_name, if_descr, if_alias, if_type, speed_mbps, mac, admin_status, oper_status, last_change, hc_counters }], events: [{ at, kind (up, down, added, removed, renumbered, reboot), if_index, if_name, detail }] }` (the 50 latest events).
-- `GET /snmp/endpoints/{id}` also returns `neighbours` (step 3): `[{ protocol (lldp, lldp-v2, cdp), local_if_index, local_port, remote_name, remote_chassis, remote_port, remote_port_desc, remote_platform, remote_addresses, matched_endpoint_id, matched_by (address, mac, name), matched_hostname, first_seen, last_seen }]`.
+- `GET /snmp/endpoints/{id}` also returns `neighbours`: `[{ protocol (lldp, lldp-v2, cdp), local_if_index, local_port, remote_name, remote_chassis, remote_port, remote_port_desc, remote_platform, remote_addresses, matched_endpoint_id, matched_by (address, mac, name), matched_hostname, first_seen, last_seen }]`.
 - `GET /topology` edges placed by LLDP/CDP carry `via` (`"LLDP"` or `"CDP"`).
 - Alert channels accept the severities `LINK_DOWN` and `LINK_UP` (event type `LINK_ALERT`, WAN links only); like traffic severities, a channel gets them only when ticked.
 - `POST /snmp/endpoints/{id}/probe` (admin): asks ephemres-snmpd to read the whole device again at its next turn; `400` if the endpoint has no set.
@@ -538,7 +541,7 @@ Traffic between two sites crosses two routers and both export it. Conversations,
 **Directions** follow the traffic zones rule: an address is *internal* when it is a monitored endpoint or private (RFC 1918, loopback, link-local, IPv6 ULA). Inbound = outside to inside, outbound = inside to outside, internal = inside to inside, transit = neither end inside.
 
 ### `GET /bandwidth/overview`
-Rates over the last five complete minutes for the routers in scope. Since v3.3.6 `total_ingress_*`, `total_egress_*`, `total_internal_*` and `total_transit_*` are the four directions of the zones rule (above), each conversation counted once; until then ingress and egress meant "towards / from a monitored endpoint", so users' PCs counted as transit. Also returns packet rates, `avg_packet_size`, `anomaly_conversations_count` and `anomaly_flows_count` (conversations whose OR'd TCP flags are SYN without ACK or RST without FIN, and the flows in them), `window_seconds` and `exporter_id`.
+Rates over the last five complete minutes for the routers in scope. Since v3.3.6 `total_ingress_*`, `total_egress_*`, `total_internal_*` and `total_transit_*` are the four directions of the zones rule (above), each conversation counted once; until then ingress and egress meant "towards / from a monitored endpoint", so users' PCs counted as transit. Also returns packet rates, `avg_packet_size`, `anomaly_conversations_count` and `anomaly_flows_count` (conversations whose OR'd TCP flags are SYN without ACK or RST without FIN, and the flows in them), `sampled_exporters_count` (exporters that sent sampled sFlow/NetFlow v5 traffic in the last 15 minutes), `window_seconds`, and `exporter_id`.
 - **Network edge (WAN):** the totals above add up what every exporter saw, so traffic that crosses two monitored routers counts twice. `wan_in_bps`/`wan_out_bps` and `wan_in_pps`/`wan_out_pps` sum only interfaces an admin marked `role: "wan"` (see `PUT /bandwidth/endpoints/{id}/interfaces`), which counts each packet once as it enters or leaves the network; "in" is traffic arriving from outside. `wan_links` has one row per WAN interface, busiest first: `exporter_id`, `exporter_hostname`, `interface_idx`, `name`, in/out rates, `speed_mbps` and `utilization_percentage` (`null` without a configured speed) and `share_percentage` of all WAN bytes. `wan_interfaces_count` is 0, and the WAN fields are zero, until an interface is marked WAN.
 - **Response:** `200 OK`
   ```json
@@ -547,10 +550,12 @@ Rates over the last five complete minutes for the routers in scope. Since v3.3.6
     "data": {
       "total_ingress_bps": 45210340.50,
       "total_egress_bps": 41732622.00,
+      "total_internal_bps": 12400000.00,
+      "total_transit_bps": 3120400.00,
       "active_exporters_count": 4,
       "unmatched_exporters_count": 1,
+      "sampled_exporters_count": 0,
       "total_flows_count": 128450,
-      "total_transit_bps": 3120400.00,
       "window_seconds": 300,
       "exporter_id": null,
       "wan_interfaces_count": 1,
@@ -670,7 +675,7 @@ Retrieves the highest-volume addresses and the largest conversations within the 
   ```
 
 ### `GET /bandwidth/applications`
-Returns the top 15 (protocol, service port) pairs by volume plus an `"Other"` row (`is_other: true`) for the rest; `percentage` is the share of all traffic in the window (`total_bytes`). Applications, QoS and zones count each conversation once (above) and come from one pass over the same rows as conversations. `service_label` comes from the shared port-name table. `traffic_zones` are always classified by address (`zones_resolution` is always `ip`): windows up to 2 hours read `flow_minute_rollups`, longer windows the hourly conversation tier `flow_conversation_hourly_rollups` (90 days). `zones_window_start` gives the start actually used, so a `1y` window reports zones for the last 90 days only.
+Returns the top 15 services by volume (merging rows that share the same `service_label`, such as DHCP 67/68, DNS over TCP/UDP, and ICMP types; portless protocols show their name without `/0`, port 0 on ported protocols like TCP/UDP/SCTP shows `"<PROTO> (no port)"`) plus an `"Other"` row (`is_other: true`) for the rest; `percentage` is the share of all traffic in the window (`total_bytes`). Applications, QoS and zones count each conversation once (above) and come from one pass over the same rows as conversations. `service_label` comes from the shared port-name table. `traffic_zones` are always classified by address (`zones_resolution` is always `ip`): windows up to 2 hours read `flow_minute_rollups`, longer windows the hourly conversation tier `flow_conversation_hourly_rollups` (90 days). `zones_window_start` gives the start actually used, so a `1y` window reports zones for the last 90 days only.
 `qos_source` and `qos_window_start` give the rollup table and start time the QoS (`qos_classes`) breakdown was read from. On TimescaleDB the hourly/daily aggregates have no ToS column, so for `24h`+ windows QoS comes from `flow_conversation_hourly_rollups`, which holds 90 days; a `1y` window then reports QoS for the last 90 days only.
 - **Query Parameters:**
   - `window` (string, default `"1h"`): Time window (`"1h"`, `"6h"`, `"24h"`, `"7d"`, `"30d"`).

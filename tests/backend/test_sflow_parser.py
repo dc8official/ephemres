@@ -176,3 +176,16 @@ def test_collector_drops_sflow_from_a_sender_that_is_not_enrolled():
     collector.handle_packet(data, ("198.51.100.66", 40000), 6343)
     assert got == [] and asked == [("198.51.100.66", 2)]
     assert collector.sampled_exporters == {}
+
+
+def test_sflow_ipv6_tso_zero_payload_length_falls_back_to_frame_length():
+    # IPv6 header with payload_length = 0 (TSO/jumbogram) + TCP header (src 443 -> dst 50000).
+    v6_hdr = struct.pack("!IHBB16s16s", 0x60000000, 0, 6, 64,
+                         socket.inet_pton(socket.AF_INET6, "2001:db8::1"),
+                         socket.inet_pton(socket.AF_INET6, "2001:db8::2"))
+    tcp_hdr = struct.pack("!HHIIBBHHH", 443, 50000, 1, 0, 0x50, 0x10, 1024, 0, 0)
+    eth = struct.pack("!6s6sH", b"\x00" * 6, b"\x00" * 6, 0x86DD) + v6_hdr + tcp_hdr
+    raw_rec = _raw_header_record(eth, frame_length=1514)
+    flows = parse_sflow_packet(_datagram([_flow_sample([raw_rec], rate=1)]), "192.0.2.50")
+    assert len(flows) == 1
+    assert flows[0]["bytes"] == 1500  # frame_length (1514) - ethernet header (14)

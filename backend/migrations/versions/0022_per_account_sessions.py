@@ -87,12 +87,26 @@ def upgrade() -> None:
     op.execute(f"UPDATE users SET max_sessions = {int(config_limit)}")
 
     op.execute(
-        "ALTER TABLE users ADD CONSTRAINT ck_users_session_idle_minutes "
-        "CHECK (session_idle_minutes BETWEEN 15 AND 240)"
+        """
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_users_session_idle_minutes') THEN
+                ALTER TABLE users ADD CONSTRAINT ck_users_session_idle_minutes
+                CHECK (session_idle_minutes BETWEEN 15 AND 240);
+            END IF;
+        END $$;
+        """
     )
     op.execute(
-        "ALTER TABLE users ADD CONSTRAINT ck_users_max_sessions "
-        "CHECK (max_sessions BETWEEN 1 AND 10)"
+        """
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_users_max_sessions') THEN
+                ALTER TABLE users ADD CONSTRAINT ck_users_max_sessions
+                CHECK (max_sessions BETWEEN 1 AND 10);
+            END IF;
+        END $$;
+        """
     )
 
     # Sessions open during the upgrade count as active now, so nobody is signed out by it.

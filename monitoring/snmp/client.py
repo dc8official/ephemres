@@ -109,15 +109,23 @@ class _Report:
 
 
 class _Protocol(asyncio.DatagramProtocol):
+    MAX_QUEUE = 256
+
     def __init__(self) -> None:
-        self.queue: asyncio.Queue = asyncio.Queue()
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=self.MAX_QUEUE)
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
-        self.queue.put_nowait(data)
+        try:
+            self.queue.put_nowait(data)
+        except asyncio.QueueFull:
+            pass
 
     def error_received(self, exc: Exception) -> None:
         # On a connected UDP socket an ICMP port-unreachable arrives here: nothing listens.
-        self.queue.put_nowait(exc)
+        try:
+            self.queue.put_nowait(exc)
+        except asyncio.QueueFull:
+            pass
 
 
 def in_subtree(oid: Oid, base: Oid) -> bool:
@@ -206,17 +214,25 @@ class SnmpClient:
         bulk = self.use_bulk if use_bulk is None else use_bulk
         current: Dict[Oid, Oid] = {c: c for c in columns}
         results: Dict[Oid, List[Varbind]] = {c: [] for c in columns}
+        # Snapshot before _walk(together), because _walk mutates self.walk_alone and already
+        # walks newly isolated columns individually.
         together = [c for c in columns if c not in self.walk_alone]
+        alone = [c for c in columns if c in self.walk_alone]
         if together:
             await self._walk(together, current, results, bulk, errors)
-        for col in columns:
-            if col in self.walk_alone:
-                await self._walk([col], current, results, bulk, errors)
+        for col in alone:
+            await self._walk([col], current, results, bulk, errors)
         return results
+
+    MAX_WALK_STEPS = 10_000
 
     async def _walk(self, active: List[Oid], current: Dict[Oid, Oid], results: Dict[Oid, List[Varbind]],
                     use_bulk: bool, errors: Optional[Dict[Oid, str]]) -> None:
+        steps = 0
         while active:
+            steps += 1
+            if steps > self.MAX_WALK_STEPS:
+                raise SnmpError(f"SNMP walk exceeded {self.MAX_WALK_STEPS} steps")
             asked = [current[c] for c in active]
             try:
                 if use_bulk:
@@ -466,12 +482,16 @@ class SnmpClient:
         sp = ber.children(data, ss, se)
         if stag != ber.SEQUENCE or len(sp) != 6:
             raise ber.BerError("bad security parameters")
+        boots = ber.dec_int(data[sp[1][1]:sp[1][2]])
+        mtime = ber.dec_int(data[sp[2][1]:sp[2][2]])
+        if not (0 <= boots <= 0x7FFFFFFF and 0 <= mtime <= 0x7FFFFFFF):
+            raise ber.BerError("SNMPv3 engineBoots or engineTime out of range")
         return {
             "msg_id": msg_id,
             "flags": flag_bytes[0],
             "engine_id": data[sp[0][1]:sp[0][2]],
-            "boots": ber.dec_int(data[sp[1][1]:sp[1][2]]),
-            "time": ber.dec_int(data[sp[2][1]:sp[2][2]]),
+            "boots": boots,
+            "time": mtime,
             "user": data[sp[3][1]:sp[3][2]],
             "auth_span": (sp[4][1], sp[4][2]),
             "priv_params": data[sp[5][1]:sp[5][2]],
@@ -498,15 +518,14 @@ class SnmpClient:
                 self.stats.auth_failures += 1
                 return None
             authenticated = True
-            # RFC 3414 3.2 step 7b: follow the device's clock from authenticated messages.
-            if m["boots"] > self.engine_boots or (m["boots"] == self.engine_boots and m["time"] > self._current_engine_time()):
-                self._set_engine_clock(m["boots"], m["time"])
         stag, ss, se = m["scoped"]
         if flags & FLAG_PRIV:
             if not authenticated or stag != ber.OCTET_STRING:
                 return None
             plain = usm.decrypt(self._keys, data[ss:se], m["priv_params"], m["boots"], m["time"])
-            _, ps, pe = ber.read_tlv(plain, 0)
+            ptag, ps, pe = ber.read_tlv(plain, 0)
+            if ptag != ber.SEQUENCE:
+                raise ber.BerError("bad decrypted scoped PDU")
             scoped_bytes, sc_s, sc_e = plain, ps, pe
         else:
             if stag != ber.SEQUENCE:
@@ -524,5 +543,17 @@ class SnmpClient:
             return None
         if self.credentials.auth and not authenticated:
             return None  # never accept an unauthenticated answer to an authenticated question
+        if self.credentials.priv and not (flags & FLAG_PRIV):
+            return None  # never accept an unencrypted answer when privacy is required
+        if authenticated:
+            # RFC 3414 3.2 step 7b: reject stale authenticated responses (>150s behind our clock
+            # or latched boots), and follow newer engine clocks.
+            if self.engine_boots == 0x7FFFFFFF or m["boots"] == 0x7FFFFFFF:
+                return None
+            est_time = self._current_engine_time()
+            if m["boots"] < self.engine_boots or (m["boots"] == self.engine_boots and m["time"] < est_time - 150):
+                return None
+            if m["boots"] > self.engine_boots or (m["boots"] == self.engine_boots and m["time"] > est_time):
+                self._set_engine_clock(m["boots"], m["time"])
         return m["msg_id"], pdu
 

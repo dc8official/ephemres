@@ -23,6 +23,7 @@ async function load() {
     deviceTypes.value = d.device_types || []
     locationsBySite.value = {}
   } catch (err) {
+    loaded = null
     console.error('Failed to load site, location and tag suggestions:', err)
   }
 }

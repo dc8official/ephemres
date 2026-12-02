@@ -23,7 +23,7 @@ from app.core.orm import AsyncSession
 
 from app.config import settings
 from app.database import AsyncSessionLocal
-from app.services.baseline_route import refresh_baseline_route
+from app.services.baseline_route import _announce_topology_change, refresh_baseline_route
 from app.services.flow_paths import flow_evidence
 from app.services.diagnostics import run_throttled_traceroute
 from app.services.driver_manager import driver_manager
@@ -392,7 +392,9 @@ def _confirm_later(endpoint_id: UUID, target_ip: str, delay: Optional[float]) ->
     async def _run() -> None:
         await asyncio.sleep(float(delay or 120.0) + 5.0)
         try:
-            await refresh_baseline_route(endpoint_id, target_ip, trigger="confirm")
+            traced = await refresh_baseline_route(endpoint_id, target_ip, trigger="confirm")
+            if isinstance(traced, dict) and traced.get("path_outcome") in ("first", "path_changed", "back_to_normal"):
+                await _announce_topology_change("ENDPOINT_ROUTE_CHANGED", endpoint_id)
         except Exception as exc:
             logger.warning("Confirming trace for %s failed: %s", endpoint_id, exc)
 
@@ -429,7 +431,12 @@ async def handle_endpoint_recovery(
         # second trace confirms it (route_paths); that trace runs here a little later, since the
         # engine has no discovery queue of its own.
         traced = await refresh_baseline_route(endpoint_id, target_ip, db=session, trigger="recovery")
-        if traced.get("path_outcome") == "pending":
+        route_moved = isinstance(traced, dict) and traced.get("path_outcome") in (
+            "first",
+            "path_changed",
+            "back_to_normal",
+        )
+        if isinstance(traced, dict) and traced.get("path_outcome") == "pending":
             _confirm_later(endpoint_id, target_ip, traced.get("confirm_after"))
 
         # Publish resolution RCA_INCIDENT event
@@ -444,10 +451,15 @@ async def handle_endpoint_recovery(
                 await broker.publish("RCA_INCIDENT", rca_payload)
         except Exception as exc:
             logger.warning("Failed to publish recovery RCA_INCIDENT event: %s", exc)
+        return route_moved
 
     if db is not None:
-        await _execute_recovery(db)
+        route_moved = await _execute_recovery(db)
+        if route_moved:
+            await _announce_topology_change("ENDPOINT_ROUTE_CHANGED", endpoint_id)
     else:
         async with AsyncSessionLocal() as session:
-            await _execute_recovery(session)
+            route_moved = await _execute_recovery(session)
             await session.commit()
+        if route_moved:
+            await _announce_topology_change("ENDPOINT_ROUTE_CHANGED", endpoint_id)

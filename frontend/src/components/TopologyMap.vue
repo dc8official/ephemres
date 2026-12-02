@@ -760,7 +760,7 @@ function formatVisData(nodesData, edgesData) {
   })
 
   const visEdges = edgesData.map(edge => ({
-    id: `${edge.source}->${edge.target}`,
+    id: `${edge.source}->${edge.target}${edge.normal_only ? ':normal' : ''}`,
     from: edge.source,
     to: edge.target,
     ...edgeFlowStyle(edge),
@@ -824,11 +824,16 @@ function toggleLayoutDirection() {
   }
 }
 
+let fetchSeq = 0
+let isUnmounted = false
+
 async function fetchTopology() {
+  const seq = ++fetchSeq
   loading.value = true
   error.value = null
   try {
     const res = await getTopology()
+    if (seq !== fetchSeq || isUnmounted) return
     const rawData = res.data?.data || res.data || {}
     const filtered = applyTopologyFilter(
       rawData.nodes || [],
@@ -846,6 +851,7 @@ async function fetchTopology() {
       edgesDataSet = new DataSet(visEdges)
 
       await nextTick()
+      if (seq !== fetchSeq || isUnmounted || !container.value) return
 
       const isLargeGraph = visNodes.length > 250
       const options = {
@@ -924,10 +930,13 @@ async function fetchTopology() {
 
     updateLegendCounts()
   } catch (err) {
+    if (seq !== fetchSeq || isUnmounted) return
     console.error('Failed to fetch topology:', err)
     error.value = 'Failed to load live network topology.'
   } finally {
-    loading.value = false
+    if (seq === fetchSeq && !isUnmounted) {
+      loading.value = false
+    }
   }
 }
 
@@ -1017,6 +1026,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  isUnmounted = true
   document.removeEventListener('click', onDocumentClick)
   if (unsubscribeSSE) unsubscribeSSE()
   if (network) network.destroy()

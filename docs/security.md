@@ -1,7 +1,7 @@
 # Ephemres Security Model, Threat Architecture & Defense Specification
 
 **Document Version:** 3.3.6  
-**Last Updated:** October 2026  
+**Last Updated:** December 2026  
 **Classification:** Public Security Specification & Threat Model  
 
 ---
@@ -44,15 +44,15 @@ The **Ephemres Network Monitoring Platform** is engineered for mission-critical 
                                    │ TLS 1.2/1.3 Termination │
                                    └────────────┬────────────┘
                                                 │
-                       ┌────────────────────────┼────────────────────────┐
-                       │ (Port 8000)            │ (UDP 2055 / 4739)      │
-                       ▼                        ▼                        ▼
-              ┌──────────────────┐    ┌──────────────────┐    ┌──────────────────┐
-              │ Native ASGI Core │    │ Flow Collector   │    │  Traceroute/ICMP │
-              │  (ephemres-api)  │    │ (ephemres-flowd) │    │(ephemres-engine) │
-              └────────┬─────────┘    └────────┬─────────┘    └────────┬─────────┘
-                       │                       │                       │
-                       └───────────────────────┼───────────────────────┘
+                       ┌────────────────────────┼────────────────────────┬────────────────────────┐
+                       │ (Port 8000)            │ (UDP 2055/4739/6343)   │ (ICMP)                 │ (Outbound UDP 161)
+                       ▼                        ▼                        ▼                        ▼
+              ┌──────────────────┐    ┌──────────────────┐    ┌──────────────────┐    ┌──────────────────┐
+              │ Native ASGI Core │    │ Flow Collector   │    │  Traceroute/ICMP │    │   SNMP Poller    │
+              │  (ephemres-api)  │    │ (ephemres-flowd) │    │(ephemres-engine) │    │ (ephemres-snmpd) │
+              └────────┬─────────┘    └────────┬─────────┘    └────────┬─────────┘    └────────┬─────────┘
+                       │                       │                       │                       │
+                       └───────────────────────┴───────────────────────┴───────────────────────┘
                                                │
                                                ▼
                               ┌──────────────────────────────────┐
@@ -63,9 +63,10 @@ The **Ephemres Network Monitoring Platform** is engineered for mission-critical 
 
 | Service Component | Port(s) | Binding Scope | Security Hardening Controls |
 | :--- | :--- | :--- | :--- |
-| **Nginx Web Server** | `80` / `443` | `0.0.0.0` (Public / LAN) | Public ingress point. Terminates TLS 1.2/1.3, sets `X-Frame-Options`, `X-Content-Type-Options` and `Referrer-Policy`, and proxies internal API traffic. HSTS is added by `ephemres-api` (see §9D); no Content-Security-Policy is set. |
+| **Nginx Web Server** | `80` / `443` | `0.0.0.0` (Public / LAN) | Public ingress point. Terminates TLS 1.2/1.3, sets `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, and `Content-Security-Policy` (see §9.E), and proxies internal API traffic. HSTS is added by `ephemres-api` (see §9.D). |
 | **Native ASGI Backend (`ephemres-api`)** | `8000` | `127.0.0.1` (Loopback Only) | Internal application server. Blocked from direct external access by firewall. |
-| **Flow Collector (`ephemres-flowd`)** | `2055` / `4739` | UDP Management Ingress | Autonomous flow collector. 4MB kernel receive buffer (granted because the installer raises `net.core.rmem_max` with `/etc/sysctl.d/90-ephemres.conf`), zero-allocation binary parsing; packets from unenrolled exporters are dropped before parsing; flows held for the database are capped by `flow.buffer_memory_limit_mb`. |
+| **Flow Collector (`ephemres-flowd`)** | `2055` / `4739` / `6343` | UDP Management Ingress | Autonomous flow collector (NetFlow v5/v9, IPFIX, sFlow v5). 4MB kernel receive buffer (granted because the installer raises `net.core.rmem_max` with `/etc/sysctl.d/90-ephemres.conf`), zero-allocation binary parsing; packets from unenrolled exporters are dropped before parsing; flows held for the database are capped by `flow.buffer_memory_limit_mb`. |
+| **SNMP Poller (`ephemres-snmpd`)** | Outbound `161` | Ephemeral UDP Outbound | Autonomous SNMPv2c/v3 poller (runs with zero capabilities and `NoNewPrivileges=yes`). Encrypted credentials (`ENC:v1:...` AES-256-GCM) are decrypted in-memory only; SNMPv3 `authPriv` strictly rejects unencrypted response downgrades. |
 | **PostgreSQL / TimescaleDB** | `5432` | `127.0.0.1` (Loopback Only) | Internal database. Protected by strong randomized password; strictly loopback bound. |
 | **FastStore IPC** | `/run/ephemres/ephemres_faststore_*.sqlite3` (`/dev/shm` fallback) | UNIX Filesystem | In-memory SQLite store (`0600 ephemres:ephemres`, no TCP port exposed) for live events between processes (when Performance Mode is on) and flowd's exporter discovery and interface lists. Sessions and sign-in lockouts are kept in PostgreSQL (`user_sessions`, `auth_login_failures`). Flows never pass through it. |
 | **ICMP Ping Probes** | ICMP | Outbound | Low-frequency health probes (default 60s cycle budget). |
@@ -217,29 +218,30 @@ Flow export is unauthenticated UDP, so `ephemres-flowd` treats every record as u
 ## 9. Operating System & Privilege Hardening
 
 ### A. Non-Root Daemon Execution
-* `ephemres-api`, `ephemres-engine`, and `ephemres-flowd` run under the dedicated unprivileged system user `ephemres` (UID/GID isolated).
+* `ephemres-api`, `ephemres-engine`, `ephemres-flowd`, and `ephemres-snmpd` run under the dedicated unprivileged system user `ephemres` (UID/GID isolated).
 * The only elevated action available to the service user is a sudoers rule (`/etc/sudoers.d/ephemres`, mode `0440`) allowing `systemctl start|stop|restart|is-active|enable|disable ephemres-flowd`, used when an administrator toggles flow ingestion in the Settings UI.
 
 ### B. Linux Capability Grants (`CAP_NET_RAW`)
 * Raw socket creation for ICMP echo requests (ping) and traceroute normally requires root privileges.
-* The systemd units grant `CAP_NET_RAW` to each daemon process through `AmbientCapabilities`, so no file capability is placed on the Python interpreter:
+* The systemd units grant `CAP_NET_RAW` to the daemons that need raw/privileged sockets through `AmbientCapabilities`, so no file capability is placed on the Python interpreter:
 
   | Unit | `AmbientCapabilities` | `CapabilityBoundingSet` |
   | :--- | :--- | :--- |
   | `ephemres-engine` | `CAP_NET_RAW` | `CAP_NET_RAW` |
   | `ephemres-flowd` | `CAP_NET_RAW`, `CAP_NET_BIND_SERVICE` | `CAP_NET_RAW`, `CAP_NET_BIND_SERVICE` |
+  | `ephemres-snmpd` | none | empty (`CapabilityBoundingSet=` + `NoNewPrivileges=yes`) |
   | `ephemres-api` | `CAP_NET_RAW` | not restricted: the flowd `sudo` rule in §9A needs `CAP_SETUID`/`CAP_SETGID` |
 
 * `deploy/install.sh` and `deploy/upgrade.sh` set a file capability only on the dedicated `traceroute` binary (`setcap cap_net_raw+ep "$(command -v traceroute)"`), used as a fallback when in-process raw-socket tracing is unavailable.
 * Releases before this change also ran `setcap cap_net_raw+ep` on the resolved virtualenv interpreter. That interpreter is the system-wide Python (for example `/usr/bin/python3.12`), so the capability applied to every Python process on the host. `deploy/upgrade.sh` now removes it when it is exactly `cap_net_raw` (the value the installer set) and leaves any other file capabilities untouched.
 
 ### C. Systemd Service Isolation
-The production unit files (`deploy/ephemres-api.service`, `deploy/ephemres-engine.service`, and `deploy/ephemres-flowd.service`) currently apply:
+The production unit files (`deploy/ephemres-api.service`, `deploy/ephemres-engine.service`, `deploy/ephemres-flowd.service`, and `deploy/ephemres-snmpd.service`) currently apply:
 * `User=ephemres` / `Group=ephemres`: daemons never run as root.
 * `RuntimeDirectory=ephemres` with `RuntimeDirectoryMode=0700`: a private runtime directory under `/run/ephemres`.
 * `Type=notify` with `WatchdogSec=45`: systemd restarts a daemon that stops sending watchdog heartbeats.
 
-Filesystem sandboxing directives (`ProtectSystem=`, `PrivateTmp=`, `NoNewPrivileges=`) are **not** enabled in the shipped units. Note that `NoNewPrivileges=true` would also stop the file capabilities in §9B from taking effect, so it can only be added together with relying solely on the units' ambient capabilities.
+`ephemres-snmpd.service` sets `NoNewPrivileges=yes` and an empty `CapabilityBoundingSet=` because it sends only from ephemeral UDP ports. Filesystem sandboxing directives (`ProtectSystem=`, `PrivateTmp=`) are **not** enabled in the shipped units, and `NoNewPrivileges=` is omitted on the three units that may invoke `sudo` or file capabilities (`ephemres-api`, `ephemres-engine`, `ephemres-flowd`).
 
 ### D. HTTP Strict Transport Security (HSTS)
 * `ephemres-api` adds `Strict-Transport-Security: max-age=31536000; includeSubDomains` to its responses when `[security] hsts_enabled = true` in `/etc/ephemres/config.toml`. The shipped config template enables it; the built-in default when the key is absent is `false`.
@@ -252,7 +254,7 @@ Filesystem sandboxing directives (`ProtectSystem=`, `PrivateTmp=`, `NoNewPrivile
   default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'
   ```
 * Everything Ephemres loads comes from its own server: scripts, styles, fonts, the API and its event stream. With the policy, a script injected into a page cannot be fetched from another host and cannot send what it reads to one. `style-src 'unsafe-inline'` is needed because components set style attributes; `data:` images are the organization logo.
-* **Existing servers:** the upgrade does not rewrite a site you already have (only an unedited v3.2.0/v3.3.0 site is replaced by the template). Add the `add_header Content-Security-Policy ...` line from the template to your site's `location /` block, then run `sudo nginx -t && sudo systemctl reload nginx`. See [Deployment §3](deployment.md).
+* **Existing servers:** `deploy/upgrade.sh` automatically inserts the template's `Content-Security-Policy` into `/etc/nginx/sites-available/ephemres` when it still matches the shipped layout (`Referrer-Policy` present and no existing `Content-Security-Policy`), saving a backup at `ephemres.pre-csp`, validating with `nginx -t`, and restoring on failure. Hand-edited sites, sites with a custom CSP, and kept legacy `netmon` sites are left untouched with a notice — add the `add_header Content-Security-Policy ...` line from `deploy/nginx.conf.template` to `location /`, then run `sudo nginx -t && sudo systemctl reload nginx`. See [Deployment §3](deployment.md).
 * A change that loads from another host (map tiles, a font service) must be added to the policy, or the browser blocks it.
 
 ---
@@ -280,13 +282,13 @@ Ephemres enforces a strict, two-tier role architecture (`ADMIN` and `VIEWER`), s
 When deploying Ephemres in production, ensure the following hardening steps are verified:
 
 - [ ] **HTTPS Enforced:** Nginx configured with valid SSL/TLS certificates, `[security] hsts_enabled = true` in `config.toml`, and (optionally) an HSTS `add_header` in the Nginx TLS server block for static assets.
-- [ ] **Content-Security-Policy Sent:** `curl -sI https://monitor.yourdomain.com/ | grep -i content-security-policy` prints the policy (Section 9.E). A server installed before v3.3.6 needs the line added by hand.
+- [ ] **Content-Security-Policy Sent:** `curl -skI https://monitor.yourdomain.com/ | grep -i content-security-policy` prints the policy (Section 9.E). On hand-edited or legacy `netmon` nginx sites where `upgrade.sh` skipped insertion, add the line from `deploy/nginx.conf.template`.
 - [ ] **Allowed Origins:** `[api] allowed_origins` in `config.toml` lists only addresses your own front end is served from. A page at any other address cannot change anything (Section 6.A).
 - [ ] **File Permissions:** Verify `/etc/ephemres/ephemres.env` has permissions `0600` owned by `ephemres:ephemres`.
 - [ ] **Database & IPC Isolation:** Ensure PostgreSQL (`5432`) listens strictly on `127.0.0.1` and FastStore shared-memory files (`/run/ephemres/ephemres_faststore*`, `/dev/shm` fallback) are owned by `ephemres:ephemres` (`0600`).
 - [ ] **Admin Password Changed:** Sign in with the initial password the installer printed (or the one in `/opt/ephemres/admin_password_reset.txt` after an upgrade), set your own, and delete that file.
 - [ ] **Secrets Present:** `/etc/ephemres/ephemres.env` exists and holds `EPHEMRES_SECRET_KEY` (32+ characters). The services refuse to start without it rather than fall back to the public development key.
-- [ ] **Firewall Egress Rules:** Restrict outbound egress from the Ephemres server strictly to necessary destinations (Port 443 for webhooks, Port 587 for SMTP).
+- [ ] **Firewall Egress Rules:** Restrict outbound egress from the Ephemres server strictly to necessary destinations (TCP 443 for webhooks, TCP 587 for SMTP, UDP 161 to polled SNMP devices when SNMP is enabled, and UDP 123 for NTP).
 
 ---
 

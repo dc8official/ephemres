@@ -349,12 +349,12 @@ async function remove(s) {
 async function runTest() {
   testing.value = true
   testResult.value = null
-  // A stored set is tested with its saved privacy; the form shows the same value.
   testedPriv.value = form.version === '3' && form.auth_protocol ? form.priv_protocol : null
   try {
-    // A stored set with no changed secrets is tested as stored; otherwise the form's values.
-    const body = form.id && !form.community && !form.auth_password && !form.priv_password
-      ? { address: testAddress.value, credential_id: form.id }
+    // When editing a stored set, send both its id (so blank secrets keep the stored ones)
+    // and the form values (so unsaved edits like Privacy: None override the saved copy).
+    const body = form.id
+      ? { address: testAddress.value, credential_id: form.id, credential: payload() }
       : { address: testAddress.value, credential: payload() }
     const res = await testSnmpCredentials(body)
     testResult.value = res.data?.data

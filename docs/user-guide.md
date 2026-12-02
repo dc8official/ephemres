@@ -55,7 +55,7 @@ Visualizes the parent-child network hierarchy with crossing-free routing and Net
 * **Frozen-Physics Real-Time Recoloring:** State changes update node colors in real time via SSE without recalculating coordinates or causing canvas movement.
 * **Collapsible Legend:** Displays live counts of node states and link verification styles.
 * **Failover view (v3.3.6):** an endpoint whose route is not its normal one is labelled **⤳ alternate path since …**; the part of its normal path not in use is drawn faded and dashed. The map redraws on every API worker as routes change.
-* **Filter (v3.3.6):** with the filter bar set, the map shows the matching endpoints and the path from Ephemres to them; everything else is hidden. **Path devices outside the filter** chooses how the other devices on those paths look: **Dim** shows them faded; **Hide** leaves out endpoints that don't match and joins the path over them with a dashed line, keeping the routers in between. The choice is remembered in the browser. (Both are offered so they can be compared on real data.)
+* **Filter (v3.3.6):** with the filter bar set, the map shows the matching endpoints and the path from Ephemres to them; everything else is hidden. **Path devices outside the filter** chooses how the other devices on those paths look: **Dim** shows them faded; **Hide** leaves out endpoints that don't match and joins the path over them with a dashed line, keeping the routers in between. The choice is remembered in the browser.
 * **Topological Root Cause Analysis (RCA):**
   - When an upstream transit gateway fails, dependent nodes are automatically classified as `INFERRED_DOWN`, preventing alert fatigue.
 
@@ -132,7 +132,7 @@ Ephemres connects directly to external mail servers or internal relays without r
 - **Recipients:** Comma-separated list of operational email addresses.
 
 ### Traffic Alerts on WAN Links (v3.3.6)
-Ephemres can warn when a WAN link is busy for a while, using the NetFlow/IPFIX traffic it already collects.
+Ephemres can warn when a WAN link is busy for a while, using SNMP interface counters where the device is polled and NetFlow/IPFIX/sFlow traffic otherwise.
 
 * **Which links:** interfaces marked **WAN** in the interface editor (Traffic → Interfaces, or the endpoint page) that have a **link speed** set. A WAN link without a speed shows "Set a speed to watch this link". LAN links are never watched.
 * **Turning it on:** Settings → Alerts → **📈 Traffic alerts on WAN links**. The default rule is a threshold (70–95%, default 80%) and a duration (5–60 minutes, default 15). Save with the Save bar.
@@ -278,7 +278,7 @@ With SNMP, Ephemres reads each device's interface names, speeds and up/down stat
    - **Use the authentication password for privacy too** for devices that take one password for both (Meraki, UniFi);
    - under **Advanced**: port, timeout, retries and context name.
 
-   Enter a device address and press **Test** to see what that device answers before saving: interfaces, 64-bit counters, LLDP/CDP neighbours, and what one read costs. Passwords are never shown again after saving: leave a password field empty when editing to keep it. Deleting a set stops polling its endpoints.
+   Enter a device address and press **Test** to see what that device answers before saving: interfaces, 64-bit counters, LLDP/CDP neighbours, and what one read costs. The dialog warns on leading or trailing spaces in community strings and passwords, and suggests choosing **Privacy: None** when an `authPriv` test fails against an `authNoPriv` device. Passwords are never shown again after saving: leave a password field empty when editing to keep it. Deleting a set stops polling its endpoints.
 2. **Assign sets to endpoints.** In the endpoint form (**SNMP credentials**), or for many at once: select endpoints on the dashboard and use **Set SNMP** in the selection bar. **None** turns SNMP off for them.
 3. **Switch SNMP on.** Settings → Data collection → **SNMP polling**, then **Save Changes**.
 
@@ -292,7 +292,7 @@ With SNMP, Ephemres reads each device's interface names, speeds and up/down stat
   **Probe now** (admin) reads the whole device again at its next turn.
 - **Interface names and speeds everywhere:** the name you typed, else the device's interface description, else its interface name; the speed you typed, else the device's. The interface editors show the device's values greyed as defaults ("From SNMP: 1 Gbps"). Type a value only to override it: a contracted 50 Mb link on a 1 Gb port should keep 50. WAN/LAN stays yours to set. A WAN link with an SNMP speed is watched by traffic alerts.
 - **Renumbered interfaces:** when a device renumbers its interfaces after a reboot, your typed entries move with them (matched by name), and the move is logged on the endpoint page.
-- **Interface traffic from the counters (step 2):** where a device answers SNMP, its interface charts and table, WAN totals and chart, traffic alerts and PDF interface figures use its counters instead of flow figures.
+- **Interface traffic from the counters:** where a device answers SNMP, its interface charts and table, WAN totals and chart, traffic alerts and PDF interface figures use its counters instead of flow figures.
   - Counters are exact, where flows are sampled and miss what the router does not export.
   - Such interfaces carry an **SNMP** badge.
   - Flows still give conversations, top talkers and applications, and remain the source for devices without SNMP.
@@ -300,7 +300,7 @@ With SNMP, Ephemres reads each device's interface names, speeds and up/down stat
   - The newest minute fills in at the next poll.
   - Errors and discards are recorded too.
   - A link with no flow export can now raise **Traffic high** from its counters. **Link silent** stays a flow alarm: it means the router stopped exporting flows.
-- **Neighbours (step 3):** the SNMP panel lists what each device reports over LLDP and CDP:
+- **Neighbours:** the SNMP panel lists what each device reports over LLDP and CDP:
   - the local port, the neighbour, its port and its address;
   - **monitored** when the neighbour is one of your endpoints (matched by address, then MAC, then name);
   - **Add as endpoint** for the others, which opens the add form filled in.

@@ -625,6 +625,8 @@ async def create_endpoint(
     # Check for soft-deleted endpoint to restore: same row, so its history comes back too.
     existing_deleted = await repo.get_by_ip(request.ip_address, include_deleted=True)
     if existing_deleted and getattr(existing_deleted, "endpoint_status", "") == "DELETED":
+        if request.snmp_credential_id:
+            await snmp_credentials.require_set(db, request.snmp_credential_id)
         restored = await repo.restore_endpoint(
             endpoint_id=existing_deleted.id,
             hostname=request.hostname,
@@ -640,6 +642,7 @@ async def create_endpoint(
             enable_scheduled_discovery=request.enable_scheduled_discovery,
             is_l2_segment=request.is_l2_segment,
             manual_parent_id=request.manual_parent_id,
+            snmp_credential_id=request.snmp_credential_id,
             # An UPDATE writes None as NULL, and both columns are NOT NULL. The add form never
             # sends them, so re-adding a deleted endpoint failed with a 500.
             flow_exporter_ips=request.flow_exporter_ips or [],

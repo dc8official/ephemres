@@ -917,12 +917,14 @@ const exportSelectedCSV = async () => {
     
     const response = await exportBatchTelemetry(selectedIds.value, startTime, endTime)
     const blob = new Blob([response.data], { type: 'text/csv' })
+    const url = window.URL.createObjectURL(blob)
     const link = document.createElement('a')
-    link.href = window.URL.createObjectURL(blob)
+    link.href = url
     link.download = `telemetry_export_${Date.now()}.csv`
     document.body.appendChild(link)
     link.click()
     document.body.removeChild(link)
+    window.URL.revokeObjectURL(url)
   } catch (err) {
     console.error('Batch export failed:', err)
     actionError.value = 'Failed to export CSV. Check server logs.'
@@ -1054,9 +1056,13 @@ const confirmDeleteEndpoint = (id) => {
 const executeDeleteEndpoint = async () => {
   formSaving.value = true
   try {
-    await deleteEndpoint(targetEndpointId.value)
+    const deletedId = targetEndpointId.value
+    await deleteEndpoint(deletedId)
+    selectedIds.value = selectedIds.value.filter((id) => id !== deletedId)
     displayDeleteDialog.value = false
     await fetchEndpoints()
+    refreshSuggestions()
+    filterState.refreshMatch()
   } catch (err) {
     deleteError.value = err.response?.data?.detail || 'Failed to delete endpoint.'
   } finally {

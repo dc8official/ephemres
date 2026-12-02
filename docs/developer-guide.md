@@ -26,6 +26,7 @@ ephemres/
 │   │   │   ├── faststore.py    # In-RAM /run/ephemres (/dev/shm) SQLite WAL cache, pub/sub & streams
 │   │   │   ├── migrator.py     # Native async migration engine (0001-0028)
 │   │   │   ├── crypto.py       # Scrypt key derivation & AES-256-GCM encryption
+│   │   │   │                   # (shared OpenSSL ctypes binding in libcrypto.py)
 │   │   │   ├── restore.py      # Cross-version database backup restoration engine
 │   │   │   ├── http_client.py  # Asynchronous socket HTTP client with SSRF defense
 │   │   │   ├── netlink.py      # Linux kernel RTNETLINK & /proc stat readers

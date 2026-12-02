@@ -74,6 +74,47 @@ class TestEndpointCreationAsync(unittest.TestCase):
 
         mock_refresh_route.assert_called_once()
 
+    @patch("app.routers.endpoints.spawn")
+    @patch("app.routers.endpoints.snmp_credentials.require_set", new_callable=AsyncMock)
+    @patch("app.routers.endpoints.AuthRepository")
+    @patch("app.routers.endpoints.EndpointRepository")
+    def test_readd_soft_deleted_endpoint_sets_and_clears_snmp_credential_id(
+        self,
+        mock_repo_cls: MagicMock,
+        mock_auth_cls: MagicMock,
+        mock_require_set: AsyncMock,
+        _mock_spawn: MagicMock,
+    ) -> None:
+        from app.routers.endpoints import CreateEndpointRequest, create_endpoint
+
+        ep_id = uuid4()
+        cred_id = uuid4()
+        repo = mock_repo_cls.return_value
+        repo.get_by_ip = AsyncMock(side_effect=[
+            None,
+            MagicMock(id=ep_id, endpoint_status="DELETED"),
+            None,
+            MagicMock(id=ep_id, endpoint_status="DELETED"),
+        ])
+        repo.restore_endpoint = AsyncMock(return_value=MagicMock(id=ep_id))
+        mock_auth_cls.return_value.create_audit_log = AsyncMock()
+        db = AsyncMock()
+
+        _mock_spawn.side_effect = lambda coro, *a, **kw: coro.close()
+        req_with_snmp = CreateEndpointRequest(
+            ip_address="10.0.0.50", hostname="sw-restored", device_type="SWITCH",
+            snmp_credential_id=cred_id,
+        )
+        self.loop.run_until_complete(create_endpoint(req_with_snmp, current_user={"sub": str(uuid4())}, db=db))
+        mock_require_set.assert_awaited_once_with(db, cred_id)
+        assert repo.restore_endpoint.call_args.kwargs["snmp_credential_id"] == cred_id
+
+        req_without_snmp = CreateEndpointRequest(
+            ip_address="10.0.0.50", hostname="sw-restored", device_type="SWITCH",
+        )
+        self.loop.run_until_complete(create_endpoint(req_without_snmp, current_user={"sub": str(uuid4())}, db=db))
+        assert repo.restore_endpoint.call_args.kwargs["snmp_credential_id"] is None
+
 
 if __name__ == "__main__":
     unittest.main()

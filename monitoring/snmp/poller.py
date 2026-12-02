@@ -116,17 +116,23 @@ def counter_delta(prev: Sample, cur: Sample, interval: float, speed_mbps: Option
     if elapsed <= 0 or wall <= 0 or wall > MAX_GAP_INTERVALS * interval + 30:
         return None
     amounts: List[int] = []
+    max_bigint = (1 << 63) - 1
     for i, (a, b) in enumerate(zip(prev.values, cur.values)):
         if a is None or b is None:
             amounts.append(0)
             continue
+        is_64 = bool(cur.hc and i < 4)
+        if a < 0 or b < 0 or (not is_64 and (a >= COUNTER32 or b >= COUNTER32)):
+            return None
         d = b - a
         if d < 0:
             # Octets and packets are 64-bit when hc (they do not wrap in practice: going back
             # means a reset); errors and discards are always 32-bit.
-            if cur.hc and i < 4:
+            if is_64:
                 return None
             d += COUNTER32
+        if d < 0 or d > max_bigint:
+            return None
         amounts.append(d)
     if speed_mbps:
         rate = max(amounts[0], amounts[1]) * 8 / elapsed

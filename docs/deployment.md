@@ -17,7 +17,7 @@ This guide details the procedures for installing, maintaining, and upgrading the
 - **Zero External Daemons:** `redis-server` is **NOT** required. FastStore runs in-memory in `/run/ephemres` (falling back to `/dev/shm`).
 - **Zero Heavy C-Libraries:** `libpango-1.0-0`, `libcairo2`, and `pypdf` are **NOT** required. PDF reports are emitted directly by `app.core.pdf`.
 - **Time Synchronization & Timezone:** Accurate system clock via NTP (`systemd-timesyncd` or `chrony`) and server timezone configured to match the operational region. Critical for TimescaleDB telemetry partitioning, RTT graph rendering, flow rollup boundaries, and SLA calculations.
-- **Network Permissions:** The `ephemres-engine` daemon requires `CAP_NET_RAW` capability to send raw ICMP packets. `ephemres-flowd` binds UDP 2055 and UDP 4739.
+- **Network Permissions:** The `ephemres-engine` daemon requires `CAP_NET_RAW` capability to send raw ICMP packets. `ephemres-flowd` binds UDP 2055 (NetFlow), UDP 4739 (IPFIX), and UDP 6343 (sFlow v5). `ephemres-snmpd` sends from ephemeral UDP ports to port 161 on polled devices.
 
 ---
 
@@ -52,12 +52,12 @@ cd /opt/ephemres/deploy
 
 **What the installer executes:**
 1. Adds the NodeSource (Node.js 20), PGDG, and Timescale apt repositories, then installs `postgresql-16`, `timescaledb-2-postgresql-16`, `python3-venv`, `python3-pip`, `nginx`, `certbot`, `traceroute`, `libcap2-bin`, and `nodejs`.
-2. Creates dedicated system user `ephemres` and minimal virtual environment at `/opt/ephemres/venv` (installing only `uvicorn` and `asyncpg`).
+2. Creates dedicated system user `ephemres` and minimal virtual environment at `/opt/ephemres/venv` (installing only the 6 pinned, hash-checked packages from `backend/requirements.lock`: `uvicorn`, `httptools`, `uvloop`, `asyncpg`, `click`, `h11`).
 3. Compiles the Vue 3 production bundle (`npm run build`).
-4. Generates `/etc/ephemres/ephemres.env` and `/etc/ephemres/config.toml` with v3.3.6 defaults.
+4. Generates `/etc/ephemres/ephemres.env`, `/etc/ephemres/config.toml` with v3.3.6 defaults, and a self-signed TLS certificate carrying `subjectAltName` entries for the configured domain, host addresses, and FQDN.
 5. Runs native async database migrations (`python3 -m app.core.migrator upgrade head`, revisions `0001`–`0028`).
 6. Sets `cap_net_raw+ep` on the `traceroute` binary. The daemons receive `CAP_NET_RAW` from `AmbientCapabilities` in their systemd units; no capability is placed on the Python interpreter.
-7. Enables and starts systemd units (`ephemres-api`, `ephemres-engine`, `ephemres-flowd` if enabled, `nginx`).
+7. Enables and starts systemd units (`ephemres-api`, `ephemres-engine`, `ephemres-snmpd`, `ephemres-flowd` if enabled, `nginx`).
 
 ---
 
@@ -111,8 +111,7 @@ sudo EPHEMRES_BRANCH=v3.3.7 bash /opt/ephemres/deploy/upgrade.sh   # name the re
    - The refreshed unit files grant `CAP_NET_RAW` to the daemons.
 4. **Smart Config Migration**: patches `/etc/ephemres/config.toml` with current defaults:
    - 5 pings at 8 s, a 2-session limit, FastStore in-RAM storage;
-   - the `[alerting]` and `[flow]` sections, including `route_change_minutes` and
-     `route_ecmp_share`.
+   - missing `[flow]` keys (`enabled`, `netflow_port`, `ipfix_port`, `sflow_port`, `sampling_multiplier`, `buffer_memory_limit_mb`; `route_change_minutes` and `route_ecmp_share` fall back to built-in defaults unless set in `config.toml`).
 5. **Code & Dependency Sync**:
    - Copies the release into `/opt/ephemres`.
    - Installs the pinned packages in `backend/requirements.lock` from the files downloaded in
@@ -137,10 +136,10 @@ sudo EPHEMRES_BRANCH=v3.3.7 bash /opt/ephemres/deploy/upgrade.sh   # name the re
 Until v3.3.6, any failure after the stop left monitoring and alerting down until someone noticed.
 
 ### After Upgrading to v3.3.6: the Content-Security-Policy Header
-New installs send a `Content-Security-Policy` header with the page (see [Security §9.E](security.md)). The upgrade does not edit an nginx site that is already in place: only an unedited v3.2.0/v3.3.0 `netmon` site is replaced by the new template, and gets the header that way. On any other server, check and add it by hand:
+New installs send a `Content-Security-Policy` header with the page (see [Security §9.E](security.md)). `upgrade.sh` automatically inserts `add_header Content-Security-Policy` from `deploy/nginx.conf.template` into `/etc/nginx/sites-available/ephemres` when it matches the shipped layout (saving a backup at `ephemres.pre-csp`, running `nginx -t`, and restoring on failure). Hand-edited sites, sites with a custom CSP, and kept legacy `netmon` sites are left alone with a notice — check and add the header by hand on those servers:
 
 ```bash
-curl -sI https://monitor.yourdomain.com/ | grep -i content-security-policy     # prints nothing when it is missing
+curl -skI https://monitor.yourdomain.com/ | grep -i content-security-policy     # prints nothing when it is missing
 grep -n "Content-Security-Policy" /opt/ephemres/deploy/nginx.conf.template      # the line to copy
 sudo nano /etc/nginx/sites-available/ephemres     # paste it into the "location /" block, beside the other add_header lines
                                                   # (the site is still named "netmon" where an edited v3.2.0/v3.3.0 site was kept)
@@ -270,6 +269,7 @@ sudo journalctl -u ephemres-snmpd -f
 tail -f /var/log/ephemres/ephemres-api.log
 tail -f /var/log/ephemres/ephemres-engine.log
 tail -f /var/log/ephemres/ephemres-flowd.log
+tail -f /var/log/ephemres/ephemres-snmpd.log
 tail -f /var/log/ephemres/error.log
 ```
 

@@ -1191,9 +1191,14 @@ function getUtilClass(util) {
   return 'util-healthy'
 }
 
-// Picks one device ('' for all in scope). The URL change reloads the page data (watch below).
-function setDevice(id) {
-  replaceQuery({ device_id: id || undefined, exporter_id: undefined })
+// Picks one device ('' for all in scope). Optionally clears the shared filter in the same
+// router.replace so clearFilter() + setDevice() cannot overwrite each other's in-flight query.
+function setDevice(id, { clearFilter = false } = {}) {
+  const changes = { device_id: id || undefined, exporter_id: undefined }
+  if (clearFilter) {
+    Object.assign(changes, { site: undefined, location: undefined, tag: undefined, type: undefined, q: undefined })
+  }
+  replaceQuery(changes)
 }
 
 async function fetchTrafficSeriesData() {
@@ -1253,8 +1258,7 @@ async function submitExporterEnrollment() {
     showEnrollModal.value = false
     // The new device has no site or tags yet: show it on its own.
     if (res.data?.data?.id) {
-      filterState.clearFilter()
-      setDevice(res.data.data.id)
+      setDevice(res.data.data.id, { clearFilter: true })
     } else {
       await refreshData()
     }
@@ -1286,6 +1290,8 @@ const actionError = ref(null)
 const editingDeviceId = ref(null)
 const editingDeviceName = ref('')
 
+let pendingInterfaceFocusId = null
+
 function openInterfaceModal(focusIdx = null, interfaces = null, deviceId = null, deviceName = '') {
   const current = interfaces || interfaceList.value || []
   let rows = current.map((item) => rowFromTelemetry(item))
@@ -1297,12 +1303,13 @@ function openInterfaceModal(focusIdx = null, interfaces = null, deviceId = null,
   editingDeviceId.value = deviceId || selectedDeviceId.value || null
   editingDeviceName.value = deviceName
   editingInterfaces.value = rows
-  showInterfaceModal.value = true
+  pendingInterfaceFocusId = null
   // Put the cursor on the link's speed (a "Set speed" or a row's edit button).
   if (focusIdx !== null && typeof focusIdx === 'number') {
     const at = rows.findIndex((r) => Number(r.index) === focusIdx)
-    if (at >= 0) nextTick(() => document.getElementById(`iface-preset-${at}`)?.focus())
+    if (at >= 0) pendingInterfaceFocusId = `iface-preset-${at}`
   }
+  showInterfaceModal.value = true
 }
 
 // "Set speed" on a link with none (review O1): the existing editor, for that link's router.
@@ -1320,7 +1327,7 @@ async function openSpeedEditor(link) {
 }
 
 function addInterfaceRow() {
-  const nextIdx = editingInterfaces.value.length + 1
+  const nextIdx = editingInterfaces.value.reduce((max, r) => Math.max(max, Number(r.index) || 0), 0) + 1
   editingInterfaces.value.push(editRow(nextIdx, `GigabitEthernet0/${nextIdx}`, null, 'lan'))
 }
 
@@ -1610,8 +1617,7 @@ async function submitExporterMapping() {
     const targetId = targetEndpointId.value
     await mapFlowExporter(selectedUnmatchedIp.value, targetId)
     showMappingModal.value = false
-    filterState.clearFilter()
-    setDevice(targetId)
+    setDevice(targetId, { clearFilter: true })
   } catch (err) {
     mappingError.value = err.response?.data?.detail || 'Failed to map exporter IP.'
   } finally {
@@ -1774,7 +1780,13 @@ watch(
 // Escape, focus and Tab handling for the modals; reopening one starts without the last attempt's message.
 useModalDialog(showMappingModal, () => { showMappingModal.value = false })
 useModalDialog(showEnrollModal, () => { showEnrollModal.value = false })
-useModalDialog(showInterfaceModal, () => { showInterfaceModal.value = false })
+useModalDialog(showInterfaceModal, () => { showInterfaceModal.value = false }, {
+  initialFocus: () => {
+    const id = pendingInterfaceFocusId
+    pendingInterfaceFocusId = null
+    return id ? document.getElementById(id) : null
+  },
+})
 watch(showInterfaceModal, () => { interfaceError.value = null })
 
 onMounted(() => {

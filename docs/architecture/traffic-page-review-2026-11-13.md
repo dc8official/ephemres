@@ -1,8 +1,9 @@
-# Traffic page review, 2026-11-13 (v3.3.6 build plan 7.3)
+# Traffic page review, 2026-11-13
 
-The Traffic page as it stands on branch `v3.3.6`, walked on a scratch stack carrying a week of
-realistic traffic. Every finding has a number so Kenneth can answer it point by point
-(agree, change it, drop it). Nothing here is built. The 7.2 items are designed after this.
+> [!NOTE]
+> **Historical design review — implemented in v3.3.6.** This note captured the pre-implementation walk-through of the rebuilt Traffic page and WAN-link analytics; the resulting changes are shipped in `v3.3.6`.
+
+The Traffic page as it stood on branch `v3.3.6`, walked on a scratch stack carrying a week of realistic traffic.
 
 ## How the data was made
 

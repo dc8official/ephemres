@@ -26,6 +26,7 @@ from app.database import AsyncSessionLocal, check_database_connection
 from app.logging_config import setup_logging
 from app.core.watchdog import start_systemd_watchdog
 from app.services.runtime_settings import get_runtime_settings, start_runtime_settings_refresh_task
+from app.version import VERSION
 from monitoring.flow.aggregator import FlowAggregator
 from monitoring.flow.collector import LEGACY_STREAM_KEY, FlowCollector
 from monitoring.flow.correlator import FlowCorrelator
@@ -97,7 +98,7 @@ async def _publish_sampled_exporters(collector: FlowCollector, store) -> None:
 
 
 async def run_flow_daemon() -> None:
-    logger.info("Starting ephemres-flowd Network Flow Telemetry Daemon (v3.3.5)...")
+    logger.info("Starting ephemres-flowd Network Flow Telemetry Daemon (v%s)...", VERSION)
 
     # Verify database connection
     await check_database_connection()

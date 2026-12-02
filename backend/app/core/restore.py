@@ -684,17 +684,19 @@ def _prepare_column_val(val: Optional[str], udt: str) -> Any:
         return str(val)
 
     if u.startswith("_"):
-        # Array type
+        # Array type: recurse on the element UDT so e.g. _timestamptz yields datetime elements
+        # rather than raw strings (which asyncpg rejects with DataError).
+        elem_udt = u[1:]
         if isinstance(val, (list, tuple)):
-            return list(val)
+            return [_prepare_column_val(item, elem_udt) for item in val]
         if isinstance(val, str):
             if val in ("{}", ""):
                 return []
             if val.startswith("{") and val.endswith("}"):
                 items = [item.strip('"') for item in val[1:-1].split(",") if item.strip()]
-                return items
-            return [val]
-        return [val]
+                return [_prepare_column_val(item, elem_udt) for item in items]
+            return [_prepare_column_val(val, elem_udt)]
+        return [_prepare_column_val(val, elem_udt)]
 
     if "timestamp" in u:
         if isinstance(val, datetime):
@@ -1516,11 +1518,15 @@ async def reconcile_and_restore_database(
         summary["tables_restored"].append("alert_channels")
 
     # 7. Restore remaining non-hypertable config tables (skipping ephemeral user_sessions)
+    _transient_cols = {
+        "endpoint_baseline_routes": {"pending_hops", "pending_at", "recent_changes", "flapping_since", "last_logged_at"},
+    }
     for t in ["alert_rules", "alert_delivery_logs", "audit_logs", "endpoint_baseline_routes", "endpoint_diagnostic_traces", "endpoint_rca_incidents", "flow_path_observations", "flow_route_changes", "endpoint_route_changes"]:
         if t in config_data and t in target_schema:
             cols, rows = config_data[t]
             target_cols = target_schema[t]
-            usable = [c for c in cols if c in target_cols]
+            skip_cols = _transient_cols.get(t, set())
+            usable = [c for c in cols if c in target_cols and c not in skip_cols]
             if not usable:
                 continue
             col_names = ", ".join(f'"{c}"' for c in usable)
@@ -1751,6 +1757,8 @@ def main() -> None:
             print(f" Secrets Re-enc:     {summary['channels_re_encrypted']} channel secrets")
             if summary['channels_disabled'] > 0:
                 print(f" Channels Disabled:  {summary['channels_disabled']} (undecryptable secrets)")
+            if summary.get('snmp_credentials_cleared', 0) > 0:
+                print(f" SNMP Creds Cleared: {summary['snmp_credentials_cleared']} (undecryptable secrets)")
             if summary['password_reset_report']:
                 print(f" Temp Passwords:     {summary['temporary_password_users']} non-admin users -> {summary['password_reset_report']}")
                 print("                     Distribute these securely, then delete the file.")

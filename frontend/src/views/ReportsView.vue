@@ -226,7 +226,7 @@
     </div>
 
     <!-- Interactive CSV Export Customizer Modal -->
-    <div v-if="showExportModal" class="modal-backdrop" @click.self="closeExportModal" @keydown="onExportModalKeydown">
+    <div v-if="showExportModal" class="modal-backdrop" @click.self="closeExportModal">
       <div 
         ref="exportModalRef" 
         class="modal-dialog" 
@@ -356,7 +356,7 @@
     </div>
 
     <!-- Interactive PDF Report Generator Modal -->
-    <div v-if="showPdfModal" class="modal-backdrop" @click.self="closePdfModal" @keydown="onPdfModalKeydown">
+    <div v-if="showPdfModal" class="modal-backdrop" @click.self="closePdfModal">
       <div 
         ref="pdfModalRef" 
         class="modal-dialog modal-dialog-lg" 
@@ -536,17 +536,17 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { DEFAULT_SLA_TARGET, toneVar, uptimeTone } from '../utils/statusTone.js'
 import { useToast } from 'primevue/usetoast'
 import { getFleetSummary, exportBatchTelemetry, generatePdfReport } from '../services/api.js'
 import FilterBar from '../components/ui/FilterBar.vue'
 import { useEndpointFilter, filterParams } from '../composables/useEndpointFilter.js'
+import { useModalDialog } from '../composables/useModalDialog.js'
 import { isOperatorOrAdmin, loadUserFromStorage } from '../services/auth.js'
 
 const toast = useToast()
 const exportModalRef = ref(null)
-let exportOpenerElement = null
 
 const loading = ref(false)
 const exporting = ref(false)
@@ -578,28 +578,34 @@ function setRange(range) {
 // The page's time filter as an ISO UTC range for the API. Custom start/end come from
 // datetime-local inputs, which are in the browser's local time; toISOString() converts them.
 // The CSV and PDF dialogs repeat this logic with their own range selectors.
-function getQueryRange() {
+function resolveRange(range, customStartStr, customEndStr) {
   const now = new Date()
-  let start = ''
-  let end = now.toISOString()
-
-  if (filterRange.value === '24h') {
-    start = new Date(now.getTime() - 24 * 3600 * 1000).toISOString()
-  } else if (filterRange.value === '7d') {
-    start = new Date(now.getTime() - 7 * 24 * 3600 * 1000).toISOString()
-  } else if (filterRange.value === '30d') {
-    start = new Date(now.getTime() - 30 * 24 * 3600 * 1000).toISOString()
-  } else {
-    start = new Date(customStart.value).toISOString()
-    end = new Date(customEnd.value).toISOString()
+  if (range === '24h') {
+    return { start: new Date(now.getTime() - 24 * 3600 * 1000).toISOString(), end: now.toISOString() }
   }
-  return { start, end }
+  if (range === '7d') {
+    return { start: new Date(now.getTime() - 7 * 24 * 3600 * 1000).toISOString(), end: now.toISOString() }
+  }
+  if (range === '30d') {
+    return { start: new Date(now.getTime() - 30 * 24 * 3600 * 1000).toISOString(), end: now.toISOString() }
+  }
+  const s = new Date(customStartStr)
+  const e = new Date(customEndStr)
+  if (!customStartStr || !customEndStr || Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) {
+    return null
+  }
+  return { start: s.toISOString(), end: e.toISOString() }
 }
 
 async function loadAllReports() {
+  const range = resolveRange(filterRange.value, customStart.value, customEnd.value)
+  if (!range) {
+    error.value = 'Enter valid custom start and end dates.'
+    return
+  }
+  const { start, end } = range
   loading.value = true
   error.value = null
-  const { start, end } = getQueryRange()
 
   try {
     const res = await getFleetSummary(start, end, activeFilter.value)
@@ -766,48 +772,17 @@ function toggleSelectAllExport() {
 }
 
 function openExportModal() {
-  exportOpenerElement = document.activeElement
   exportScope.value = 'all'
   exportRange.value = filterRange.value
   exportSelectedIds.value = endpoints.value.map(e => e.id)
   showExportModal.value = true
-  nextTick(() => {
-    if (exportModalRef.value) {
-      const first = exportModalRef.value.querySelector('button, input')
-      first?.focus()
-    }
-  })
 }
 
 function closeExportModal() {
   showExportModal.value = false
-  nextTick(() => {
-    exportOpenerElement?.focus()
-  })
 }
 
-// Keyboard focus stays inside the open dialog: Tab from the last control wraps to the first,
-// Shift+Tab from the first wraps to the last, and Escape closes it (focus returns to the opener).
-function onExportModalKeydown(e) {
-  if (e.key === 'Escape') {
-    closeExportModal()
-    return
-  }
-  if (e.key !== 'Tab' || !exportModalRef.value) return
-  const focusables = exportModalRef.value.querySelectorAll(
-    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-  )
-  if (!focusables.length) return
-  const first = focusables[0]
-  const last = focusables[focusables.length - 1]
-  if (e.shiftKey && document.activeElement === first) {
-    e.preventDefault()
-    last.focus()
-  } else if (!e.shiftKey && document.activeElement === last) {
-    e.preventDefault()
-    first.focus()
-  }
-}
+useModalDialog(showExportModal, closeExportModal)
 
 async function triggerExport() {
   const targetIds = exportScope.value === 'all'
@@ -816,21 +791,14 @@ async function triggerExport() {
 
   if (targetIds.length === 0) return
 
-  exporting.value = true
-  const now = new Date()
-  let start = ''
-  let end = now.toISOString()
-
-  if (exportRange.value === '24h') {
-    start = new Date(now.getTime() - 24 * 3600 * 1000).toISOString()
-  } else if (exportRange.value === '7d') {
-    start = new Date(now.getTime() - 7 * 24 * 3600 * 1000).toISOString()
-  } else if (exportRange.value === '30d') {
-    start = new Date(now.getTime() - 30 * 24 * 3600 * 1000).toISOString()
-  } else {
-    start = new Date(exportCustomStart.value).toISOString()
-    end = new Date(exportCustomEnd.value).toISOString()
+  const range = resolveRange(exportRange.value, exportCustomStart.value, exportCustomEnd.value)
+  if (!range) {
+    toast.add({ severity: 'error', summary: 'Invalid Dates', detail: 'Enter valid custom start and end dates.', life: 4000 })
+    return
   }
+  const { start, end } = range
+
+  exporting.value = true
 
   try {
     // "All" with a filter: the server picks the endpoints from the filter itself.
@@ -873,7 +841,6 @@ async function triggerExport() {
 // -------------------------------------------------------------
 const showPdfModal = ref(false)
 const pdfModalRef = ref(null)
-let pdfOpenerElement = null
 const generatingPdf = ref(false)
 const pdfTemplate = ref('availability') // 'availability', 'bandwidth', 'master'
 const pdfScope = ref('all')
@@ -896,47 +863,17 @@ function toggleSelectAllPdf() {
 }
 
 function openPdfModal() {
-  pdfOpenerElement = document.activeElement
   pdfScope.value = 'all'
   pdfRange.value = filterRange.value
   pdfSelectedIds.value = endpoints.value.map(e => e.id)
   showPdfModal.value = true
-  nextTick(() => {
-    if (pdfModalRef.value) {
-      const first = pdfModalRef.value.querySelector('button, input')
-      first?.focus()
-    }
-  })
 }
 
 function closePdfModal() {
   showPdfModal.value = false
-  nextTick(() => {
-    pdfOpenerElement?.focus()
-  })
 }
 
-// Same focus handling as the CSV dialog (onExportModalKeydown).
-function onPdfModalKeydown(e) {
-  if (e.key === 'Escape') {
-    closePdfModal()
-    return
-  }
-  if (e.key !== 'Tab' || !pdfModalRef.value) return
-  const focusables = pdfModalRef.value.querySelectorAll(
-    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-  )
-  if (!focusables.length) return
-  const first = focusables[0]
-  const last = focusables[focusables.length - 1]
-  if (e.shiftKey && document.activeElement === first) {
-    e.preventDefault()
-    last.focus()
-  } else if (!e.shiftKey && document.activeElement === last) {
-    e.preventDefault()
-    first.focus()
-  }
-}
+useModalDialog(showPdfModal, closePdfModal)
 
 async function triggerPdfExport() {
   const targetIds = pdfScope.value === 'all'
@@ -945,21 +882,14 @@ async function triggerPdfExport() {
 
   if (targetIds.length === 0) return
 
-  generatingPdf.value = true
-  const now = new Date()
-  let start = ''
-  let end = now.toISOString()
-
-  if (pdfRange.value === '24h') {
-    start = new Date(now.getTime() - 24 * 3600 * 1000).toISOString()
-  } else if (pdfRange.value === '7d') {
-    start = new Date(now.getTime() - 7 * 24 * 3600 * 1000).toISOString()
-  } else if (pdfRange.value === '30d') {
-    start = new Date(now.getTime() - 30 * 24 * 3600 * 1000).toISOString()
-  } else {
-    start = new Date(pdfCustomStart.value).toISOString()
-    end = new Date(pdfCustomEnd.value).toISOString()
+  const range = resolveRange(pdfRange.value, pdfCustomStart.value, pdfCustomEnd.value)
+  if (!range) {
+    toast.add({ severity: 'error', summary: 'Invalid Dates', detail: 'Enter valid custom start and end dates.', life: 4000 })
+    return
   }
+  const { start, end } = range
+
+  generatingPdf.value = true
 
   try {
     // With a filter the PDF prints it; "all" lets the server pick the endpoints from it.

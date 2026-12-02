@@ -10,13 +10,21 @@ This document details the PostgreSQL 14+ schema design, TimescaleDB hypertable p
 erDiagram
     endpoints ||--o{ endpoint_events : "records state periods (Hypertable)"
     endpoints ||--o{ endpoint_probe_samples : "records per-cycle RTT/loss (Hypertable)"
-    endpoints ||--o{ endpoint_baseline_routes : "stores baseline traceroute"
+    endpoints ||--o{ endpoint_baseline_routes : "stores current and normal traceroute"
+    endpoints ||--o{ endpoint_route_changes : "logs route changes and flapping"
     endpoints ||--o{ endpoint_diagnostic_traces : "stores ephemeral JSONB traces"
     endpoints ||--o{ endpoint_rca_incidents : "tracks root cause outages"
     endpoints ||--o{ flow_minute_rollups : "attributes traffic (Hypertable)"
     endpoints ||--o{ flow_interface_minute_rollups : "attributes interface traffic (Hypertable)"
     endpoints ||--o{ flow_path_observations : "tracks flow forwarding paths"
     endpoints ||--o{ flow_route_changes : "records dominant path changes"
+    endpoints ||--o{ traffic_alert_state : "tracks open WAN traffic alerts"
+    snmp_credentials ||--o{ endpoints : "authenticates SNMP polling"
+    endpoints ||--o| snmp_device_state : "stores poller profile and counters"
+    endpoints ||--o{ snmp_interfaces : "stores polled interface inventory"
+    endpoints ||--o{ snmp_interface_events : "records link and reboot events"
+    endpoints ||--o{ snmp_interface_minute_rollups : "records SNMP traffic (Hypertable)"
+    endpoints ||--o{ snmp_neighbours : "tracks LLDP/CDP neighbours"
     alert_channels ||--o{ alert_delivery_logs : "records dispatch audit"
     users ||--o{ user_sessions : "maintains active sessions"
     users ||--o{ ended_sessions : "remembers why sessions ended"
@@ -211,7 +219,7 @@ interface tables through `services/interface_traffic.py` (an SNMP row wins for i
 - **`snmp_device_state.counters`** (`JSONB`). Each interface's last reading `[wall time, sysUpTime,
   discontinuity, 64-bit, values]`, so a restart of snmpd carries on with deltas.
 
-### `snmp_neighbours` and step 3 columns (Migration `0028`, v3.3.6)
+### `snmp_neighbours` and Device Inventory Columns (Migration `0028`, v3.3.6)
 - **`snmp_neighbours`.** LLDP / LLDP-V2 / CDP neighbours per polled endpoint. Transient:
   re-read with each inventory, and rows not reported again are deleted.
   - `endpoint_id` (FK cascade), `nkey` (identifies a neighbour across reads; unique with the
@@ -321,7 +329,7 @@ The overview's own figures (five minutes: directions, flows, packet size, anomal
 
 | Section | Range within the last 7 days | Range reaching further back |
 | :--- | :--- | :--- |
-| Routers, interfaces, network edge (WAN) | `flow_interface_minute_rollups` | `flow_interface_hourly_rollups` (an hour straddling the start or end counts whole) |
+| Routers, interfaces, network edge (WAN) | `interface_traffic` (`snmp_interface_minute_rollups` where polled, else `flow_interface_minute_rollups`) | `interface_traffic` (`snmp_interface_hourly_rollups` where polled, else `flow_interface_hourly_rollups`; an hour straddling the start or end counts whole) |
 | Top conversations, QoS, anomalies, traffic zones | Over 2 hours: `flow_conversation_hourly_rollups` (an hour straddling the start or end counts whole) | same: covers 90 days, so a longer custom range shows only its last 90 days |
 
 Per-endpoint views and, since v3.3.6, every Traffic page figure built from conversations (and the PDF's) count each conversation once per bucket when several routers export it (the largest report). Interface figures are per interface, so they are not merged; the WAN links' totals count each packet once at the network edge.
@@ -441,7 +449,7 @@ Migration `0014` sets `timescaledb.materialized_only = false` on both `flow_hour
 ### Hourly Interface Continuous Aggregate (`flow_interface_hourly_rollups` — Migration `0016`)
 Pre-aggregates per-interface minute rollups into 1-hour windows while retaining the busiest single minute (`peak_in_minute_bytes`, `peak_out_minute_bytes`) for accurate peak utilization over 30-day windows (retained 365 days, `materialized_only = false`).
 
-Refresh windows (Migration `0018`): each refresh policy materializes only the buckets inside its window and then moves the aggregate's watermark, below which the real-time view reads materialized data only. Hours the job scheduler misses for longer than the window (workers disabled, database down) would never be filled in, so the windows reach as far back as retention allows: `endpoint_probe_hourly` and `flow_hourly_rollups` 29 days, `flow_daily_rollups` 60 days, `flow_interface_hourly_rollups` 6 days (its source keeps 7), `node_historical_baselines_cagg` 28 days. A refresh only recomputes missing or invalidated buckets, so a normal hourly run still processes about one hour of data.
+Refresh windows (Migrations `0018`, `0027`): each refresh policy materializes only the buckets inside its window and then moves the aggregate's watermark, below which the real-time view reads materialized data only. Hours the job scheduler misses for longer than the window (workers disabled, database down) would never be filled in, so the windows reach as far back as retention allows: `endpoint_probe_hourly` and `flow_hourly_rollups` 29 days, `flow_daily_rollups` 60 days, `flow_interface_hourly_rollups` and `snmp_interface_hourly_rollups` 6 days (their sources keep 7), `node_historical_baselines_cagg` 28 days. A refresh only recomputes missing or invalidated buckets, so a normal hourly run still processes about one hour of data.
 
 ### Hourly Conversation Continuous Aggregate (`flow_conversation_hourly_rollups` — Migration `0021`)
 One row per hour, exporter and conversation (`src_ip`, `dst_ip`, endpoint ids, `protocol`, `dst_port`) with summed `bytes`, `packets` and `flow_count`, OR-ed `tcp_flags` and the highest `tos`. It serves every view that needs addresses or ToS over more than 2 hours, which used to scan `flow_minute_rollups`. Real-time (`materialized_only = false`), no group indexes, refreshed hourly over the last 31 days and kept 90 days. History older than 31 days at migration time is not materialized. The first refresh is scheduled right after the migration and runs in the background; until it finishes, long windows stay slow and may answer `504`.

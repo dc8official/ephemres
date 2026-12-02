@@ -453,3 +453,41 @@ def test_user_list_carries_live_session_counts_and_survives_a_store_error():
     broken = InMemorySessionStore()
     broken.active_session_counts = AsyncMock(side_effect=RuntimeError("down"))
     assert listed(broken) is None
+
+
+def test_postgres_register_session_avoids_cross_user_for_update_deadlock():
+    from app.services.session_store import PostgresSessionStore
+
+    uid = str(uuid4())
+    executed_sql = []
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def add(self, obj):
+            pass
+
+        async def execute(self, stmt, params=None):
+            executed_sql.append(str(stmt))
+            return SimpleNamespace(fetchall=lambda: [], scalar=lambda: 0)
+
+        async def flush(self):
+            pass
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    store = PostgresSessionStore(lambda: FakeSession())
+    _run(store.register_session(uid, "jti-1", ttl_seconds=600, max_sessions=2))
+    # Inside the locked transaction (before the post-commit cleanup), only FOR NO KEY UPDATE
+    # and the user-scoped sweep run — no FOR UPDATE and no cross-account sweep.
+    assert any("FOR NO KEY UPDATE" in sql for sql in executed_sql)
+    assert not any("FOR UPDATE" in sql for sql in executed_sql)
+    assert "WHERE s.user_id = CAST(:uid AS uuid)" in executed_sql[1]

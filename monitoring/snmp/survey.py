@@ -342,11 +342,26 @@ async def run_survey(host: str, creds: Credentials, *, port: int = 161, timeout:
                 + (f" auth={creds.auth}" if isinstance(creds, UserAuth) and creds.auth else "")
                 + (f" priv={creds.priv}" if isinstance(creds, UserAuth) and creds.priv else ""),
     }
-    async with SnmpClient(host, creds, port=port, timeout=timeout, retries=retries, max_repetitions=max_repetitions) as c:
-        report.update(await read_device(c, use_bulk=use_bulk, interval=interval))
-        report["totals"] = {"requests": c.stats.requests, "sends": c.stats.sends, "timeouts": c.stats.timeouts,
-                            "dropped": c.stats.dropped, "bytes_in": c.stats.bytes_in, "bytes_out": c.stats.bytes_out,
-                            "max_repetitions": c.max_repetitions, "seconds": round(time.monotonic() - started, 2)}
+    try:
+        async with SnmpClient(host, creds, port=port, timeout=timeout, retries=retries, max_repetitions=max_repetitions) as c:
+            report.update(await read_device(c, use_bulk=use_bulk, interval=interval))
+            report["totals"] = {"requests": c.stats.requests, "sends": c.stats.sends, "timeouts": c.stats.timeouts,
+                                "dropped": c.stats.dropped, "bytes_in": c.stats.bytes_in, "bytes_out": c.stats.bytes_out,
+                                "max_repetitions": c.max_repetitions, "seconds": round(time.monotonic() - started, 2)}
+    except (OSError, ValueError) as exc:
+        report.update({
+            "ok": False,
+            "error": f"Could not reach {host}:{port}: {exc}",
+            "error_kind": "network",
+            "sections": {},
+            "unanswered_columns": {},
+            "interfaces": [],
+            "system": {},
+            "totals": {"requests": 0, "sends": 0, "timeouts": 0, "dropped": 0, "bytes_in": 0, "bytes_out": 0,
+                       "max_repetitions": max_repetitions, "seconds": round(time.monotonic() - started, 2)},
+            "findings": [],
+        })
+        return report
     report["findings"] = findings(report)
     return report
 

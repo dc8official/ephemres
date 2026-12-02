@@ -1,19 +1,15 @@
 # Ephemres SNMP Guide (v3.3.6)
 
-SNMP in v3.3.6 is being built in two steps (build plan section 8.1):
+Ephemres v3.3.6 includes two SNMP components:
 
-1. **Device survey (built).** A command that reads, from one device, everything the planned SNMP
-   poller would read: system information, interfaces with their counters, IPv4 addresses, and
-   LLDP and CDP neighbours. It shows what each device really answers before the poller's
-   scope is fixed.
-2. **Poller (step 1 built).** `ephemres-snmpd`, its own service like `ephemres-flowd`.
-   - Built: shared, encrypted credential sets; interface names, speeds and up/down status;
-     reboot detection.
-   - Also built: interface traffic from the counters (step 2); neighbours on the map, in
-     root-cause analysis, WAN link-down alerts and link-down re-traces (step 3).
+1. **Device survey (`monitoring/snmp/survey.py`).** A command-line tool (and the engine behind the Settings → Test button) that reads system information, interfaces with their counters, IPv4 addresses, and LLDP and CDP neighbours from one device, reporting what the device answers and what a read costs.
+2. **SNMP poller (`ephemres-snmpd`).** An always-running daemon alongside `ephemres-flowd` that polls enrolled devices for:
+   - shared, encrypted credential sets; interface names, speeds, and up/down status; and reboot detection;
+   - per-minute interface traffic from interface counters (`snmp_interface_minute_rollups`);
+   - LLDP/CDP neighbours on the topology map and in root-cause analysis, WAN `LINK_DOWN`/`LINK_UP` alerts, and link-down route re-traces.
 
-   Settings, credential sets and the endpoint panel are described in the user guide, section 9.
-   The design is vendor-neutral (`docs/architecture/snmp-vendor-research.md`): each device's
+   Settings, credential sets, and the endpoint panel are described in [User Guide §9](user-guide.md).
+   The design is vendor-neutral ([SNMP Vendor Research](architecture/snmp-vendor-research.md)): each device's
    capability profile is learned on first contact, not assumed from its vendor.
 
 Everything is hand-written (zero-dependency rule): BER encoding, SNMP v2c and v3, and the v3
@@ -197,9 +193,9 @@ to be surveyed on real branch hardware.
 Quirks found, and what the code does about them:
 
 - **RouterOS drops any request that asks for `lldpRemManAddrTable` together with other
-  columns,** silently. Walks now fall back to one column at a time after a multi-column request
-  goes unanswered. Each read of such a device still pays the timeout once (about 4 s with the
-  defaults): the poller should remember, per device, which columns to walk alone.
+  columns,** silently. Walks fall back to one column at a time after a multi-column request
+  goes unanswered, and `ephemres-snmpd` remembers per device which columns to walk alone in
+  `profile.py` so the timeout is paid once rather than on every poll.
 - **RouterOS returns extra varbinds (and `noSuchObject`) in GETNEXT replies.** Walks ignore what
   does not belong to the column asked for.
 - **Wrong v3 settings are reported differently by each vendor:** see section 5. RouterOS never
@@ -212,7 +208,10 @@ Quirks found, and what the code does about them:
 ## 7. The poller (ephemres-snmpd)
 
 - **Turning it on.**
-  1. Add a credential set in Settings → Data collection; use **Test** first.
+  1. Add a credential set in Settings → Data collection; use **Test** first. The form warns on
+     leading/trailing whitespace in community strings and passwords, and suggests switching
+     **Privacy** to **None** when an `authPriv` test fails on an `authNoPriv` device (unsaved
+     form changes are merged with the stored secrets when testing an existing set).
   2. Assign the set to endpoints: in the endpoint form, or **Set SNMP** in the dashboard
      selection bar.
   3. Switch **SNMP polling** on.
@@ -235,7 +234,7 @@ Quirks found, and what the code does about them:
   else `ifName`; the typed speed, else `ifHighSpeed`. When interface numbers change after a
   reboot, typed entries move with their interface (matched by unique name), and the move is
   logged.
-- **Traffic (step 2):**
+- **Interface Traffic:**
   - Every poll also reads each interface's counters, in the same walk as the status:
     - octets and packets, 64-bit where the device has them, 32-bit otherwise;
     - errors and discards;
