@@ -252,7 +252,7 @@ Quirks found, and what the code does about them:
   - The readings are saved, so a restart of snmpd loses nothing.
   - 32-bit-only devices are fine on slow links; at 100 Mb/s a 32-bit octet counter wraps in
     under 6 minutes, so keep the poll interval short there.
-- **Neighbours (step 3):**
+- **Neighbours:**
   - Read on each probe, and with each inventory read when the device answered LLDP or CDP at its
     probe; the device's IPv4 addresses and sysName are read at the same time.
   - Each neighbour is matched to a monitored endpoint by, in order:
@@ -261,7 +261,7 @@ Quirks found, and what the code does about them:
     2. its chassis MAC against the MACs of known interfaces;
     3. its system name without the domain.
   - When a device's matched neighbours change, every API worker is told to rebuild its map.
-- **Link events (step 3):** the alert leader claims interface up/down events every 10 seconds,
+- **Link events:** the alert leader claims interface up/down events every 10 seconds,
   each exactly once.
   - WAN links send `LINK_DOWN` / `LINK_UP` to channels that ticked them.
   - Every link change asks the scheduler leader to re-trace the routes through that device: the

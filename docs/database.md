@@ -313,7 +313,7 @@ The window picked in the UI decides the table. The UI only offers windows the ta
 | Applications, QoS classes, traffic zones, top talkers, conversations, security tiles and table | `flow_minute_rollups`, counted once | `flow_conversation_hourly_rollups` for whole hours, `flow_minute_rollups` for the partial first hour, counted once | same | same |
 | Interfaces (now, average, p95, busiest minute) | Interface minute tables | Interface minute tables | Interface minute tables | Interface hourly tables (p95 over hourly averages) |
 
-The overview's own figures (five minutes: directions, flows, packet size, anomalies) read the last 5 minutes of `flow_minute_rollups`, counted once. Conversation rows name the routers that saw them and their first and last seen time from the same tiers (to the hour beyond 2 hours); nothing new is stored for this. Phase 5 of v3.3.6 (the Traffic page) added no migration: the busiest minute per hour was already in the hourly interface aggregates (0016, 0027).
+The overview's own figures (five minutes: directions, flows, packet size, anomalies) read the last 5 minutes of `flow_minute_rollups`, counted once. Conversation rows name the routers that saw them and their first and last seen time from the same tiers (to the hour beyond 2 hours); nothing new is stored for this. The v3.3.6 Traffic page rework added no migration: the busiest minute per hour was already in the hourly interface aggregates (0016, 0027).
 
 **Endpoint detail, Bandwidth & Flow tab:**
 

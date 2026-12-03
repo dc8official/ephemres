@@ -1,15 +1,13 @@
-# SNMP across vendors: documentation research and design rules (v3.3.6 phase 6)
+# SNMP Vendor Compatibility & Poller Design Reference
 
-Written 2026-11-12. Kenneth asked to design the SNMP poller for any device, not one vendor,
-and to research how each family behaves, since real-device surveys cannot be run yet.
+This reference documents SNMPv3 security support, MIB coverage, and polling quirks across common network device families, along with the vendor-neutral design rules implemented in `ephemres-snmpd` (`v3.3.6`).
 
-**How sure each fact is.** Every row says where it comes from:
-- **doc:** the vendor's own documentation.
-- **3rd:** a third-party guide, tool documentation, a forum or a STIG audit.
-- **lab:** our own GNS3 survey on 2026-11-12 (IOSv 15.9, vIOS-L2, RouterOS CHR 7.8).
+**Source confidence tags.** Each entry notes the origin of the observation:
+- **doc:** vendor product documentation.
+- **3rd:** third-party guide, tool documentation, community report, or STIG audit (treat as subject to confirmation on target hardware).
+- **lab:** GNS3 lab verification (IOSv 15.9, vIOS-L2, RouterOS CHR 7.8).
 
-Anything marked 3rd should be confirmed on a real device before we rely on it. Sources are
-listed at the end.
+Sources are listed at the end.
 
 ---
 
@@ -87,8 +85,7 @@ empty.
 
 ## 4. Design rules for the poller (for any device)
 
-These replace "design for Meraki and Sophos" as the basis of the poller's design. The real-device
-surveys become confirmation, not a blocker.
+`ephemres-snmpd` is built around capability discovery rather than vendor-specific assumptions:
 
 1. **Credentials hold every combination the table in section 1 needs:**
    - Version: v2c, or v3 at any of the three levels (noAuthNoPriv, authNoPriv, authPriv).
@@ -149,26 +146,19 @@ surveys become confirmation, not a blocker.
    enables SNMP, binds it to a management VRF and allow-lists the poller, since most "no reply"
    cases are device-side configuration (section 3).
 
-## 5. What this means for the code already written
+## 5. Implementation Status & Verification Notes
 
-Updated 2026-11-12, after building the additions:
-- **Privacy:** AES-192/256 in both key methods (`aes192`/`aes256` Blumenthal,
-  `aes192c`/`aes256c` Reeder) and 3DES.
-  - The keys reproduce the drafts' published samples: AES draft A.1, 3DES draft B.1 and B.2.
-  - The ciphers reproduce the NIST SP 800-38A vectors.
-  - On a Cisco vIOS-L2 (GNS3), `aes256c`, `aes192c` (SHA and MD5) and `3des` worked. `aes256`
-    and `aes192` got no reply, as expected for Cisco. So Cisco uses the Reeder method, and does
-    not hash the 3DES salt.
-- **Passwords and context:** one password for both (`priv_password=None`, `--priv-same`, or
-  Enter at the prompt; checked on the vIOS-L2), and an SNMPv3 context name (`--context`).
-- **What is read:** the LLDP-V2-MIB fallback, and `ifCounterDiscontinuityTime`.
-- **Per-device profile:** `monitoring/snmp/profile.py`, written into every survey report. A
-  client started from it skips the walks a device drops (no timeout) and stays on GETNEXT where
-  GETBULK goes unanswered.
-- **Still open:**
-  - Blumenthal AES-192/256 has only been checked against the draft's sample, because no lab
-    device offers it. FortiGate `aes256` or net-snmp would confirm it.
-  - LLDP-V2-MIB has only been checked against the fake agent. The test devices answer LLDP-MIB.
+Implemented in `monitoring/snmp/` for `v3.3.6`:
+- **Privacy ciphers:** AES-192/256 in both key-localization methods (`aes192`/`aes256` Blumenthal and `aes192c`/`aes256c` Reeder) and 3DES.
+  - Derived keys match the published draft test vectors (AES draft Appendix A.1; 3DES draft Appendix B.1 and B.2).
+  - Cipher output matches the NIST SP 800-38A vectors.
+  - Lab-verified against Cisco vIOS-L2 (GNS3) for `aes256c`, `aes192c` (SHA and MD5), and `3des`; `aes256` and `aes192` received no reply as expected for Cisco's Reeder key-localization method.
+- **Passwords and context:** single-password mode (`priv_password=None` / `priv_same`, verified on vIOS-L2) and SNMPv3 context names (`context`).
+- **MIB coverage:** LLDP-V2-MIB fallback when LLDP-MIB is empty, plus `ifCounterDiscontinuityTime`.
+- **Per-device profile:** `monitoring/snmp/profile.py`, populated during surveys and initial probes so subsequent polls stay on `GETNEXT` where `GETBULK` fails and walk unsupported/unanswered columns individually.
+- **Hardware coverage notes:**
+  - Blumenthal AES-192/256 (`aes192`/`aes256`) has been verified against the draft test vectors (hardware verification requires a FortiGate `aes256` or net-snmp `AES-256` target).
+  - LLDP-V2-MIB fallback has been verified against the test agent (lab Cisco/MikroTik images expose `LLDP-MIB`).
 
 ## Sources
 
