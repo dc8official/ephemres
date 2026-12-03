@@ -1,7 +1,7 @@
 # Ephemres Security Model, Threat Architecture & Defense Specification
 
-**Document Version:** 3.3.5  
-**Last Updated:** October 2026  
+**Document Version:** 3.3.6  
+**Last Updated:** December 2026  
 **Classification:** Public Security Specification & Threat Model  
 
 ---
@@ -22,13 +22,14 @@ The **Ephemres Network Monitoring Platform** is engineered for mission-critical 
 
 | Version | Release Type | Security Support Status | Recommended Action |
 | :--- | :--- | :--- | :--- |
-| **v3.3.5** | Feature, Telemetry & Route Augmentation Release | **Active / Current Standard** | Current production standard with Traffic Analytics, Per-Cycle Probe History, WAN Edge Totals, and NetFlow Route Augmentation. |
-| **v3.3.2.v** | Vertical Integration Release | **Supported (Production Ready)** | Supported zero-dependency native core release; upgrading to `v3.3.5` is recommended, though `v3.3.2.v` remains safe and supported in production. |
+| **v3.3.6** | Traffic, SNMP & Hardening Release | **Active / Current Standard** | Current production standard: rebuilt Traffic page, sFlow and SNMP polling, sites, tags and the shared filter, per-account sessions, and the first-phase review fixes (same-origin writes, bounded flow records, Content-Security-Policy). |
+| **v3.3.5** | Feature, Telemetry & Route Augmentation Release | **Supported (Production Ready)** | Supported production release with Traffic Analytics, Per-Cycle Probe History, WAN Edge Totals, and NetFlow Route Augmentation; upgrading to `v3.3.6` is recommended. |
+| **v3.3.2.v** | Vertical Integration Release | **Supported (Production Ready)** | Supported zero-dependency native core release; upgrading to `v3.3.6` is recommended, though `v3.3.2.v` remains safe and supported in production. |
 | **v3.3.0** | Enterprise LTS Release | **Supported (Long-Term Support / LTS)** | Supported long-term maintenance track with Flow Exporter & Interface Telemetry. |
-| **v3.1.35s** | Legacy Release | **Unsupported / End of Support** | No longer supported; upgrade to `v3.3.0` (LTS) or the newest release (`v3.3.5`). |
-| **v3.3.1n** | Transitional Rebranding Release | **Unsupported / Superseded** | Transitional rebranding branch; upgrade directly to `v3.3.5`. |
-| **<= v3.2.0** | Legacy Release | **Unsupported / Superseded** | Upgrade to `v3.3.0` (LTS) or `v3.3.5` recommended. |
-| **< v3.1** | Legacy Alpha / Beta | **End of Life (EOL)** | Unmaintained; migrate to `v3.3.5` immediately. |
+| **v3.1.35s** | Legacy Release | **Unsupported / End of Support** | No longer supported; upgrade to `v3.3.0` (LTS) or the newest release (`v3.3.6`). |
+| **v3.3.1n** | Transitional Rebranding Release | **Unsupported / Superseded** | Transitional rebranding branch; upgrade directly to `v3.3.6`. |
+| **<= v3.2.0** | Legacy Release | **Unsupported / Superseded** | Upgrade to `v3.3.0` (LTS) or `v3.3.6` recommended. |
+| **< v3.1** | Legacy Alpha / Beta | **End of Life (EOL)** | Unmaintained; migrate to `v3.3.6` immediately. |
 
 ---
 
@@ -43,15 +44,15 @@ The **Ephemres Network Monitoring Platform** is engineered for mission-critical 
                                    │ TLS 1.2/1.3 Termination │
                                    └────────────┬────────────┘
                                                 │
-                       ┌────────────────────────┼────────────────────────┐
-                       │ (Port 8000)            │ (UDP 2055 / 4739)      │
-                       ▼                        ▼                        ▼
-              ┌──────────────────┐    ┌──────────────────┐    ┌──────────────────┐
-              │ Native ASGI Core │    │ Flow Collector   │    │  Traceroute/ICMP │
-              │  (ephemres-api)  │    │ (ephemres-flowd) │    │(ephemres-engine) │
-              └────────┬─────────┘    └────────┬─────────┘    └────────┬─────────┘
-                       │                       │                       │
-                       └───────────────────────┼───────────────────────┘
+                       ┌────────────────────────┼────────────────────────┬────────────────────────┐
+                       │ (Port 8000)            │ (UDP 2055/4739/6343)   │ (ICMP)                 │ (Outbound UDP 161)
+                       ▼                        ▼                        ▼                        ▼
+              ┌──────────────────┐    ┌──────────────────┐    ┌──────────────────┐    ┌──────────────────┐
+              │ Native ASGI Core │    │ Flow Collector   │    │  Traceroute/ICMP │    │   SNMP Poller    │
+              │  (ephemres-api)  │    │ (ephemres-flowd) │    │(ephemres-engine) │    │ (ephemres-snmpd) │
+              └────────┬─────────┘    └────────┬─────────┘    └────────┬─────────┘    └────────┬─────────┘
+                       │                       │                       │                       │
+                       └───────────────────────┴───────────────────────┴───────────────────────┘
                                                │
                                                ▼
                               ┌──────────────────────────────────┐
@@ -62,9 +63,10 @@ The **Ephemres Network Monitoring Platform** is engineered for mission-critical 
 
 | Service Component | Port(s) | Binding Scope | Security Hardening Controls |
 | :--- | :--- | :--- | :--- |
-| **Nginx Web Server** | `80` / `443` | `0.0.0.0` (Public / LAN) | Public ingress point. Terminates TLS 1.2/1.3, sets `X-Frame-Options`, `X-Content-Type-Options` and `Referrer-Policy`, and proxies internal API traffic. HSTS is added by `ephemres-api` (see §9D); no Content-Security-Policy is set. |
+| **Nginx Web Server** | `80` / `443` | `0.0.0.0` (Public / LAN) | Public ingress point. Terminates TLS 1.2/1.3, sets `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, and `Content-Security-Policy` (see §9.E), and proxies internal API traffic. HSTS is added by `ephemres-api` (see §9.D). |
 | **Native ASGI Backend (`ephemres-api`)** | `8000` | `127.0.0.1` (Loopback Only) | Internal application server. Blocked from direct external access by firewall. |
-| **Flow Collector (`ephemres-flowd`)** | `2055` / `4739` | UDP Management Ingress | Autonomous flow collector. 4MB kernel receive buffer (granted because the installer raises `net.core.rmem_max` with `/etc/sysctl.d/90-ephemres.conf`), zero-allocation binary parsing; packets from unenrolled exporters are dropped before parsing; flows held for the database are capped by `flow.buffer_memory_limit_mb`. |
+| **Flow Collector (`ephemres-flowd`)** | `2055` / `4739` / `6343` | UDP Management Ingress | Autonomous flow collector (NetFlow v5/v9, IPFIX, sFlow v5). 4MB kernel receive buffer (granted because the installer raises `net.core.rmem_max` with `/etc/sysctl.d/90-ephemres.conf`), zero-allocation binary parsing; packets from unenrolled exporters are dropped before parsing; flows held for the database are capped by `flow.buffer_memory_limit_mb`. |
+| **SNMP Poller (`ephemres-snmpd`)** | Outbound `161` | Ephemeral UDP Outbound | Autonomous SNMPv2c/v3 poller (runs with zero capabilities and `NoNewPrivileges=yes`). Encrypted credentials (`ENC:v1:...` AES-256-GCM) are decrypted in-memory only; SNMPv3 `authPriv` strictly rejects unencrypted response downgrades. |
 | **PostgreSQL / TimescaleDB** | `5432` | `127.0.0.1` (Loopback Only) | Internal database. Protected by strong randomized password; strictly loopback bound. |
 | **FastStore IPC** | `/run/ephemres/ephemres_faststore_*.sqlite3` (`/dev/shm` fallback) | UNIX Filesystem | In-memory SQLite store (`0600 ephemres:ephemres`, no TCP port exposed) for live events between processes (when Performance Mode is on) and flowd's exporter discovery and interface lists. Sessions and sign-in lockouts are kept in PostgreSQL (`user_sessions`, `auth_login_failures`). Flows never pass through it. |
 | **ICMP Ping Probes** | ICMP | Outbound | Low-frequency health probes (default 60s cycle budget). |
@@ -117,20 +119,31 @@ When an authenticated administrator views alert channels (`GET /api/v1/alerts/ch
 * **Sensitive Query Parameters:** Query parameters matching `sig`, `token`, `key`, `secret`, `webhook`, `auth`, `api_key`, `password`, `access_token`, `apikey`, `bearer`, or `code` are masked.
 * **Header Preservation:** Custom headers (e.g. `Authorization: Bearer <token>`) are masked in the UI. When an administrator saves channel modifications, existing secrets are preserved without overwriting them with bullet masks.
 
+### D. SNMP Credentials (v3.3.6)
+* **Storage:** SNMP communities and v3 passwords are stored as one AES-256-GCM value per credential set (`snmp_credentials.secrets`), like alert channel secrets, and restored with re-encryption.
+* **Write-only:** the API never returns them, only whether each is set; leaving a field empty when editing keeps the stored value.
+* **Audit:** changes are audited without the secrets.
+* **Test button:** admin only, at most 6 runs a minute per API worker, and audited (`SNMP:TEST` with the address). It sends SNMP from the server to any address an admin types.
+* **Read-only:** the poller and the survey only read (GET, GETNEXT, GETBULK); there is no SET and no traps.
+* **Recommended:** SNMPv3 with SHA-2 and AES on devices, and an ACL that allows only the Ephemres server.
+
 ---
 
 ## 6. Authentication, Session Governance & Multi-Worker State
 
 ### A. JWT in Secure HttpOnly Cookies
 * **XSS Defense:** Authentication tokens are stored inside browser `HttpOnly`, `SameSite=Lax`, and `Secure` (in HTTPS production) cookies. Malicious client-side JavaScript cannot read session tokens.
+* **Writes Only From the Server's Own Page (v3.3.6):** A cookie travels with any request a browser makes, whichever page asked for it. `ephemres-api` therefore refuses, with `403` and before any handler runs, a `POST`, `PUT`, `PATCH` or `DELETE` under `/api/` whose `Origin` header names another host than the one the request was sent to (`SameOriginWritesMiddleware` in `app.core.asgi`). Hosts are compared without port or scheme, because Nginx passes `Host $host`; origins listed in `[api] allowed_origins` also pass. A request with no `Origin` (a script, `curl`, the deploy tools) passes unless the browser marks it `Sec-Fetch-Site: cross-site` or `same-site`. `SameSite=Lax` alone did not cover a sibling subdomain or an old browser: in the November 2026 review a form on another site, posting `text/plain`, created an admin account. Each refusal is logged with the origin and the path.
 * **Cryptographic JTI Enforcement:** Every issued token carries a cryptographically unique 32-character hex `jti` (JWT ID, generated via `secrets.token_hex(16)`). Tokens lacking a valid `jti` claim are rejected immediately.
-* **Session Lifetime:** Access tokens expire `session_timeout` minutes after login (default 120). The value comes from **Admin Settings → Security & Discovery**, falling back to `[security] session_timeout_minutes` in `config.toml`.
+* **Session Lifetime (v3.3.6):** A session ends after the account's own idle timeout (`users.session_idle_minutes`: admin 15, 30 or 60 minutes; viewer 30 minutes to 4 hours), counted from the last real interaction reported through `POST /auth/activity`. Polling and the live-event stream don't count, so an unattended screen still times out. Admin sessions also end 12 hours after sign-in whatever the activity. Tokens and cookies last until that absolute end plus one hour (viewers: a 7-day backstop plus one hour); the session row in PostgreSQL, not the token, decides. A user can call `/auth/activity` from a script to stay signed in; that is accepted, since they could equally keep clicking. The global `session_timeout` setting is no longer used.
 
 ### B. Distributed Multi-Worker Session Governance
 In production, `ephemres-api` runs with multiple Uvicorn workers (`--workers 2`). Ephemres prevents single-worker auth bypasses via distributed session drivers:
 * **Driver Architecture:** Session validity is verified on every request against `PostgresSessionStore`, which all workers share, in both Standard and Performance Mode. The store is the only authority: a worker never accepts a session from its own memory, and a store error rejects the request (fail closed).
 * **Authorization From the Database:** The role and the active / must-change flags are read from the account's database row on every request; the token's `role` claim is ignored. Demoting, promoting or disabling an account takes effect on its next request, and a role change also signs the account out.
-* **Concurrent Device Quota:** Accounts are limited to `[security] max_active_sessions_per_user` concurrent sessions (default 2, range 1–10). A further login evicts the oldest session (FIFO).
+* **Concurrent Device Quota:** Each account has its own session limit (`users.max_sessions`, 1–10); `[security] max_active_sessions_per_user` (default 2) is the value new accounts start with. A further login evicts the oldest session (FIFO), and that browser is told it was signed in elsewhere.
+* **Session List for Admins:** Admins can list an account's live sessions (address and browser recorded at sign-in) and end one or all of them; both are audited. The token id never leaves the server, and an admin's own current session can't be ended there.
+* **Why a Session Ended:** Each ended session leaves a row in `ended_sessions` (reason, kept 8 days), and the `401` for its token carries `X-Session-End-Reason`, so users see "signed in on another device" instead of an unexplained sign-out.
 * **Instantaneous Session Revocation:** Changing an account password, an admin reset, disabling or re-roling an account, or clicking "Sign Out Everywhere" deletes its session records from the shared store, so the next request on any worker is rejected.
 * **Forced Initial Password Reset (API-enforced):** Accounts flagged `must_change_password` (new users, admin resets, the installer's admin, upgrade resets) get `403 Password change required` on every API route except `POST /api/v1/auth/change-password`, which always requires the current (temporary) password.
 * **No Default Admin Password:** `deploy/install.sh` generates a random initial admin password, prints it once and stores only its scrypt hash. `deploy/upgrade.sh` replaces an `admin` password still equal to an earlier installer default (`admin`, or the old env file's `DEFAULT_ADMIN_PASSWORD`) with a random temporary one in the root-only `/opt/ephemres/admin_password_reset.txt`, and removes `DEFAULT_ADMIN_PASSWORD` from the env files.
@@ -153,7 +166,7 @@ When determining the client's real IP address for audit logs and security polici
 * Direct external requests attempting to spoof `X-Forwarded-For: 127.0.0.1` are rejected, preventing bypass of brute-force shields and IP audit spoofing.
 
 ### B. IP-Scoped Brute-Force Lockouts
-* **Threshold:** After `lockout_threshold` failed attempts (default 5; **Admin Settings → Security & Discovery**) the `IP:username` pair is locked for 15 minutes. The failure counter resets after 30 minutes without further failures.
+* **Threshold:** After `lockout_threshold` failed attempts (default 5; **Admin Settings → Users & access → Sign-in protection**) the `IP:username` pair is locked for 15 minutes. The failure counter resets after 30 minutes without further failures.
 * **Shared, Persistent Counters:** Failures are counted in the store all workers share (the `auth_login_failures` table, in both modes), with one atomic upsert per failure. Counters survive API restarts and cannot be pushed out by flooding sign-ins with other usernames.
 * **No Username Oracle:** A sign-in for an unknown or disabled username spends the same scrypt verification as a real one, so response time does not reveal which usernames exist. Concurrent scrypt work is capped per worker (128 MiB each).
 * **Edge Rate Limit:** The shipped Nginx site limits `POST /api/v1/auth/login` to 10 requests a minute per client address (burst 5) and answers `429` beyond that. Existing sites are not rewritten by upgrades: copy the `limit_req_zone` line and the `location = /api/v1/auth/login` block from `deploy/nginx.conf.template`.
@@ -187,39 +200,62 @@ Ephemres eliminates external HTML-to-PDF rendering engines (`WeasyPrint`, `wkhtm
 Every generated PDF byte stream is hashed prior to transmission:
 * **SHA-256 Digest Header**: The HTTP response attaches an `X-Report-SHA256` header containing the hex-encoded SHA-256 digest of the exact PDF payload so auditors can verify document authenticity and detect post-export tampering.
 
+### F. Values No Database Column Holds (v3.3.6)
+PostgreSQL text holds no NUL character and no integer wider than 64 bits. Requests carrying either used to reach the database and come back as a `500`.
+* A NUL character (`%00`) in the path or the query string answers `400` before routing, whichever route it was meant for. This matters for the shared filter (`site`, `location`, `tag`, `type`, `q`), which routes read from the query string directly.
+* In a JSON body a NUL in any string, including strings inside lists and objects, is a `422` on its field. So is an integer outside the 64-bit range on any field.
+* Paging values are bounded (`page` and `offset` up to 2,000,000,000; `interface_idx` up to 2,147,483,647).
+
+### G. Flow Records From the Network (v3.3.6)
+Flow export is unauthenticated UDP, so `ephemres-flowd` treats every record as untrusted even from a registered exporter.
+* **Impossible values are left out.** A record whose bytes or packets exceed 2^50, whose protocol exceeds 255 or whose port exceeds 65535 is dropped at intake, counted and logged at most once a minute. Before, one such record made every later write fail until flowd was restarted.
+* **A refused row costs only itself.** If the database still refuses a write for a value in it, the batch is written again in pieces and only the refused rows are dropped, each logged. A database that is unreachable keeps everything for the next flush, as before.
+* **The exporter's clock is not trusted.** The export packet carries the exporter's clock at sending. When it is more than 2 minutes from the arrival time, the flow's times are moved by the difference; a start still in the future or over a day old is stored at arrival. A router with a wrong clock, or a forged timestamp, can no longer place traffic years away or create a storage chunk per far date.
+* **The sampling multiplier is bounded** (1 to 1,000,000), since every unsampled flow's bytes are multiplied by it.
+
 ---
 
 ## 9. Operating System & Privilege Hardening
 
 ### A. Non-Root Daemon Execution
-* `ephemres-api`, `ephemres-engine`, and `ephemres-flowd` run under the dedicated unprivileged system user `ephemres` (UID/GID isolated).
+* `ephemres-api`, `ephemres-engine`, `ephemres-flowd`, and `ephemres-snmpd` run under the dedicated unprivileged system user `ephemres` (UID/GID isolated).
 * The only elevated action available to the service user is a sudoers rule (`/etc/sudoers.d/ephemres`, mode `0440`) allowing `systemctl start|stop|restart|is-active|enable|disable ephemres-flowd`, used when an administrator toggles flow ingestion in the Settings UI.
 
 ### B. Linux Capability Grants (`CAP_NET_RAW`)
 * Raw socket creation for ICMP echo requests (ping) and traceroute normally requires root privileges.
-* The systemd units grant `CAP_NET_RAW` to each daemon process through `AmbientCapabilities`, so no file capability is placed on the Python interpreter:
+* The systemd units grant `CAP_NET_RAW` to the daemons that need raw/privileged sockets through `AmbientCapabilities`, so no file capability is placed on the Python interpreter:
 
   | Unit | `AmbientCapabilities` | `CapabilityBoundingSet` |
   | :--- | :--- | :--- |
   | `ephemres-engine` | `CAP_NET_RAW` | `CAP_NET_RAW` |
   | `ephemres-flowd` | `CAP_NET_RAW`, `CAP_NET_BIND_SERVICE` | `CAP_NET_RAW`, `CAP_NET_BIND_SERVICE` |
+  | `ephemres-snmpd` | none | empty (`CapabilityBoundingSet=` + `NoNewPrivileges=yes`) |
   | `ephemres-api` | `CAP_NET_RAW` | not restricted: the flowd `sudo` rule in §9A needs `CAP_SETUID`/`CAP_SETGID` |
 
 * `deploy/install.sh` and `deploy/upgrade.sh` set a file capability only on the dedicated `traceroute` binary (`setcap cap_net_raw+ep "$(command -v traceroute)"`), used as a fallback when in-process raw-socket tracing is unavailable.
 * Releases before this change also ran `setcap cap_net_raw+ep` on the resolved virtualenv interpreter. That interpreter is the system-wide Python (for example `/usr/bin/python3.12`), so the capability applied to every Python process on the host. `deploy/upgrade.sh` now removes it when it is exactly `cap_net_raw` (the value the installer set) and leaves any other file capabilities untouched.
 
 ### C. Systemd Service Isolation
-The production unit files (`deploy/ephemres-api.service`, `deploy/ephemres-engine.service`, and `deploy/ephemres-flowd.service`) currently apply:
+The production unit files (`deploy/ephemres-api.service`, `deploy/ephemres-engine.service`, `deploy/ephemres-flowd.service`, and `deploy/ephemres-snmpd.service`) currently apply:
 * `User=ephemres` / `Group=ephemres`: daemons never run as root.
 * `RuntimeDirectory=ephemres` with `RuntimeDirectoryMode=0700`: a private runtime directory under `/run/ephemres`.
 * `Type=notify` with `WatchdogSec=45`: systemd restarts a daemon that stops sending watchdog heartbeats.
 
-Filesystem sandboxing directives (`ProtectSystem=`, `PrivateTmp=`, `NoNewPrivileges=`) are **not** enabled in the shipped units. Note that `NoNewPrivileges=true` would also stop the file capabilities in §9B from taking effect, so it can only be added together with relying solely on the units' ambient capabilities.
+`ephemres-snmpd.service` sets `NoNewPrivileges=yes` and an empty `CapabilityBoundingSet=` because it sends only from ephemeral UDP ports. Filesystem sandboxing directives (`ProtectSystem=`, `PrivateTmp=`) are **not** enabled in the shipped units, and `NoNewPrivileges=` is omitted on the three units that may invoke `sudo` or file capabilities (`ephemres-api`, `ephemres-engine`, `ephemres-flowd`).
 
 ### D. HTTP Strict Transport Security (HSTS)
 * `ephemres-api` adds `Strict-Transport-Security: max-age=31536000; includeSubDomains` to its responses when `[security] hsts_enabled = true` in `/etc/ephemres/config.toml`. The shipped config template enables it; the built-in default when the key is absent is `false`.
 * The same flag marks the session cookie `Secure`.
 * Static frontend assets are served directly by Nginx, which does not add HSTS in the shipped `deploy/nginx.conf.template`; add `add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;` to the TLS server block to cover them.
+
+### E. Content-Security-Policy (v3.3.6)
+* The shipped `deploy/nginx.conf.template` sends a policy with the page (`location /`):
+  ```text
+  default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'
+  ```
+* Everything Ephemres loads comes from its own server: scripts, styles, fonts, the API and its event stream. With the policy, a script injected into a page cannot be fetched from another host and cannot send what it reads to one. `style-src 'unsafe-inline'` is needed because components set style attributes; `data:` images are the organization logo.
+* **Existing servers:** `deploy/upgrade.sh` automatically inserts the template's `Content-Security-Policy` into `/etc/nginx/sites-available/ephemres` when it still matches the shipped layout (`Referrer-Policy` present and no existing `Content-Security-Policy`), saving a backup at `ephemres.pre-csp`, validating with `nginx -t`, and restoring on failure. Hand-edited sites, sites with a custom CSP, and kept legacy `netmon` sites are left untouched with a notice — add the `add_header Content-Security-Policy ...` line from `deploy/nginx.conf.template` to `location /`, then run `sudo nginx -t && sudo systemctl reload nginx`. See [Deployment §3](deployment.md).
+* A change that loads from another host (map tiles, a font service) must be added to the policy, or the browser blocks it.
 
 ---
 
@@ -246,11 +282,13 @@ Ephemres enforces a strict, two-tier role architecture (`ADMIN` and `VIEWER`), s
 When deploying Ephemres in production, ensure the following hardening steps are verified:
 
 - [ ] **HTTPS Enforced:** Nginx configured with valid SSL/TLS certificates, `[security] hsts_enabled = true` in `config.toml`, and (optionally) an HSTS `add_header` in the Nginx TLS server block for static assets.
+- [ ] **Content-Security-Policy Sent:** `curl -skI https://monitor.yourdomain.com/ | grep -i content-security-policy` prints the policy (Section 9.E). On hand-edited or legacy `netmon` nginx sites where `upgrade.sh` skipped insertion, add the line from `deploy/nginx.conf.template`.
+- [ ] **Allowed Origins:** `[api] allowed_origins` in `config.toml` lists only addresses your own front end is served from. A page at any other address cannot change anything (Section 6.A).
 - [ ] **File Permissions:** Verify `/etc/ephemres/ephemres.env` has permissions `0600` owned by `ephemres:ephemres`.
 - [ ] **Database & IPC Isolation:** Ensure PostgreSQL (`5432`) listens strictly on `127.0.0.1` and FastStore shared-memory files (`/run/ephemres/ephemres_faststore*`, `/dev/shm` fallback) are owned by `ephemres:ephemres` (`0600`).
 - [ ] **Admin Password Changed:** Sign in with the initial password the installer printed (or the one in `/opt/ephemres/admin_password_reset.txt` after an upgrade), set your own, and delete that file.
 - [ ] **Secrets Present:** `/etc/ephemres/ephemres.env` exists and holds `EPHEMRES_SECRET_KEY` (32+ characters). The services refuse to start without it rather than fall back to the public development key.
-- [ ] **Firewall Egress Rules:** Restrict outbound egress from the Ephemres server strictly to necessary destinations (Port 443 for webhooks, Port 587 for SMTP).
+- [ ] **Firewall Egress Rules:** Restrict outbound egress from the Ephemres server strictly to necessary destinations (TCP 443 for webhooks, TCP 587 for SMTP, UDP 161 to polled SNMP devices when SNMP is enabled, and UDP 123 for NTP).
 
 ---
 

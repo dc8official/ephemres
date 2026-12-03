@@ -106,6 +106,8 @@ HYPERTABLE_NAMES = {
     "flow_hourly_rollups",
     "flow_daily_rollups",
     "flow_interface_minute_rollups",
+    # Migration 0027 (v3.3.6): interface traffic from SNMP counters.
+    "snmp_interface_minute_rollups",
     "monitoring_service_events",
 }
 
@@ -115,6 +117,8 @@ CONFIG_TABLE_ORDER = [
     "app_settings",
     "system_settings",
     "endpoint_groups",
+    # Migration 0026 (v3.3.6): SNMP credential sets, before the endpoints that point at them.
+    "snmp_credentials",
     "endpoints",
     "alert_channels",
     "alert_rules",
@@ -125,6 +129,7 @@ CONFIG_TABLE_ORDER = [
     "endpoint_rca_incidents",
     "flow_path_observations",
     "flow_route_changes",
+    "endpoint_route_changes",
     "user_sessions",
 ]
 
@@ -289,6 +294,9 @@ def _get_default_v332_schema() -> Dict[str, Dict[str, str]]:
             "last_login": "timestamptz",
             "created_at": "timestamptz",
             "updated_at": "timestamptz",
+            # Migration 0022 (v3.3.6). Older backups lack them; see "2. Restore users".
+            "session_idle_minutes": "int4",
+            "max_sessions": "int4",
         },
         "app_settings": {
             "id": "uuid",
@@ -314,6 +322,9 @@ def _get_default_v332_schema() -> Dict[str, Dict[str, str]]:
             "hostname": "varchar",
             "device_type": "varchar",
             "location": "varchar",
+            # Migration 0023 (v3.3.6); older backups have neither, and both are optional.
+            "site": "varchar",
+            "tags": "_text",
             "description": "text",
             "monitoring_enabled": "bool",
             "endpoint_status": "varchar",
@@ -325,17 +336,43 @@ def _get_default_v332_schema() -> Dict[str, Dict[str, str]]:
             "is_l2_segment": "bool",
             "flow_exporter_ips": "_inet",
             "flow_interface_aliases": "jsonb",
+            # Migration 0026 (v3.3.6): the endpoint's SNMP credential set; cleared below when
+            # the set did not come back.
+            "snmp_credential_id": "uuid",
             "device_role": "varchar",
             "created_by": "uuid",
             "created_at": "timestamptz",
             "updated_at": "timestamptz",
             "deleted_at": "timestamptz",
         },
+        # Migration 0026 (v3.3.6): shared SNMP credential sets; `secrets` is ENC:v1: JSON.
+        "snmp_credentials": {
+            "id": "uuid",
+            "name": "varchar",
+            "version": "varchar",
+            "username": "varchar",
+            "auth_protocol": "varchar",
+            "priv_protocol": "varchar",
+            "priv_same": "bool",
+            "context": "varchar",
+            "port": "int4",
+            "timeout_ms": "int4",
+            "retries": "int4",
+            "secrets": "text",
+            "created_at": "timestamptz",
+            "updated_at": "timestamptz",
+        },
         "endpoint_baseline_routes": {
             "endpoint_id": "uuid",
             "updated_at": "timestamptz",
             "total_hops": "int4",
             "hops": "jsonb",
+            # Migration 0024 (v3.3.6). The hold-down state (pending, recent changes, flapping) is
+            # transient and not restored; an older backup's rows get normal = current below.
+            "current_since": "timestamptz",
+            "normal_hops": "jsonb",
+            "normal_since": "timestamptz",
+            "normal_pinned": "bool",
         },
         "endpoint_diagnostic_traces": {
             "id": "uuid",
@@ -380,6 +417,18 @@ def _get_default_v332_schema() -> Dict[str, Dict[str, str]]:
             "old_next_hop": "inet",
             "new_out_if": "int4",
             "new_next_hop": "inet",
+        },
+        # Migration 0024 (v3.3.6): normal / current route changes per endpoint.
+        "endpoint_route_changes": {
+            "id": "uuid",
+            "endpoint_id": "uuid",
+            "changed_at": "timestamptz",
+            "kind": "varchar",
+            "trigger": "varchar",
+            "from_hops": "jsonb",
+            "to_hops": "jsonb",
+            "first_diff_hop": "int4",
+            "detail": "text",
         },
         "alert_channels": {
             "id": "uuid",
@@ -430,6 +479,9 @@ def _get_default_v332_schema() -> Dict[str, Dict[str, str]]:
             "jti": "varchar",
             "created_at": "timestamptz",
             "expires_at": "timestamptz",
+            "last_activity_at": "timestamptz",
+            "client_ip": "varchar",
+            "user_agent": "varchar",
         },
         "endpoint_events": {
             "id": "uuid",
@@ -481,6 +533,20 @@ def _get_default_v332_schema() -> Dict[str, Dict[str, str]]:
             "in_packets": "int8",
             "out_packets": "int8",
             "flow_count": "int4",
+        },
+        # Migration 0027 (v3.3.6): same shape plus errors and discards, from SNMP counters.
+        "snmp_interface_minute_rollups": {
+            "bucket": "timestamptz",
+            "exporter_id": "uuid",
+            "interface_idx": "int4",
+            "in_bytes": "int8",
+            "out_bytes": "int8",
+            "in_packets": "int8",
+            "out_packets": "int8",
+            "in_errors": "int8",
+            "out_errors": "int8",
+            "in_discards": "int8",
+            "out_discards": "int8",
         },
     }
 
@@ -618,17 +684,19 @@ def _prepare_column_val(val: Optional[str], udt: str) -> Any:
         return str(val)
 
     if u.startswith("_"):
-        # Array type
+        # Array type: recurse on the element UDT so e.g. _timestamptz yields datetime elements
+        # rather than raw strings (which asyncpg rejects with DataError).
+        elem_udt = u[1:]
         if isinstance(val, (list, tuple)):
-            return list(val)
+            return [_prepare_column_val(item, elem_udt) for item in val]
         if isinstance(val, str):
             if val in ("{}", ""):
                 return []
             if val.startswith("{") and val.endswith("}"):
                 items = [item.strip('"') for item in val[1:-1].split(",") if item.strip()]
-                return items
-            return [val]
-        return [val]
+                return [_prepare_column_val(item, elem_udt) for item in items]
+            return [_prepare_column_val(val, elem_udt)]
+        return [_prepare_column_val(val, elem_udt)]
 
     if "timestamp" in u:
         if isinstance(val, datetime):
@@ -965,6 +1033,10 @@ def scan_backup_metadata_and_configs(
                                 and "received" in data_cols
                             ):
                                 parent = "endpoint_probe_samples"
+                            elif "in_errors" in data_cols or "in_discards" in data_cols:
+                                # Before the flow interface test: the SNMP table has the same
+                                # columns plus these (migration 0027).
+                                parent = "snmp_interface_minute_rollups"
                             elif (
                                 "interface_idx" in data_cols
                                 or ("in_bytes" in data_cols and "out_bytes" in data_cols)
@@ -1195,6 +1267,22 @@ async def reconcile_and_restore_database(
         target_user_map = {str(r["username"]): str(r["id"]) for r in existing_users}
         temporary_passwords: List[Tuple[str, str]] = []
 
+        # A backup from before v3.3.6 has no per-account session columns. Left out, every
+        # restored account would get the column default (30 minutes), which cuts a viewer's
+        # previous 2 hours to 30; fill in each role's default and the configured session limit
+        # instead. Only for new rows' sake: an account that already exists on this server
+        # keeps its own values, because these columns are not in the dump's update set then.
+        fill_session_idle = "session_idle_minutes" not in cols and "session_idle_minutes" in target_cols
+        fill_max_sessions = "max_sessions" not in cols and "max_sessions" in target_cols
+        role_names_by_id: Dict[str, str] = {}
+        if fill_session_idle:
+            for r in await _fetch_all(conn, "SELECT id, role_name FROM roles;"):
+                role_names_by_id[str(r["id"])] = str(r["role_name"]).upper()
+            usable.append("session_idle_minutes")
+        if fill_max_sessions:
+            usable.append("max_sessions")
+        from app.services import session_policy
+
         for row in rows:
             uname = str(row.get("username", ""))
             dump_id = str(row.get("id"))
@@ -1208,6 +1296,12 @@ async def reconcile_and_restore_database(
             # Remap role_id
             if row.get("role_id") and str(row["role_id"]) in role_id_map:
                 row["role_id"] = role_id_map[str(row["role_id"])]
+
+            if fill_session_idle:
+                role_name = role_names_by_id.get(str(row.get("role_id") or ""), "VIEWER")
+                row["session_idle_minutes"] = str(session_policy.default_idle_minutes(role_name))
+            if fill_max_sessions:
+                row["max_sessions"] = str(session_policy.default_max_sessions())
 
             if not pwd.startswith("$scrypt$"):
                 summary["legacy_hashes_upgraded"] += 1
@@ -1231,7 +1325,12 @@ async def reconcile_and_restore_database(
             placeholders = ", ".join(f"${i+1}" for i in range(len(usable)))
             vals = [_prepare_column_val(row.get(c), target_cols.get(c, "varchar")) for c in usable]
 
-            update_cols = [c for c in usable if c not in ("id", "username", "created_at", "updated_at")]
+            filled = {"session_idle_minutes"} if fill_session_idle else set()
+            if fill_max_sessions:
+                filled.add("max_sessions")
+            update_cols = [
+                c for c in usable if c not in ("id", "username", "created_at", "updated_at") and c not in filled
+            ]
             set_parts = [f'"{c}" = EXCLUDED."{c}"' for c in update_cols]
             if "updated_at" in target_cols:
                 set_parts.append('"updated_at" = NOW()')
@@ -1293,6 +1392,42 @@ async def reconcile_and_restore_database(
             await _execute_sql(conn, sql, *vals)
         summary["tables_restored"].append("endpoint_groups")
 
+    # 4b. Restore SNMP credential sets (migration 0026). Their secrets are encrypted with the
+    # backup server's key like alert channels', so they are re-encrypted the same way; a set
+    # whose secrets cannot be read is still restored (its endpoints keep pointing at it) but
+    # with empty secrets, so it fails visibly in the SNMP status until an admin re-enters them.
+    valid_snmp_credential_ids: Set[str] = set()
+    if "snmp_credentials" in config_data and "snmp_credentials" in target_schema:
+        cols, rows = config_data["snmp_credentials"]
+        target_cols = target_schema["snmp_credentials"]
+        usable = [c for c in cols if c in target_cols]
+        col_names = ", ".join(f'"{c}"' for c in usable)
+        placeholders = ", ".join(f"${i+1}" for i in range(len(usable)))
+        update_cols = [c for c in usable if c not in ("id", "created_at")]
+        set_clause = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in update_cols)
+        for row in rows:
+            row = dict(row)
+            raw = str(row.get("secrets") or "")
+            new_secrets, is_valid = re_encrypt_alert_channel_config(raw, old_secret_key)
+            if not is_valid:
+                new_secrets = ""
+                summary["snmp_credentials_cleared"] = summary.get("snmp_credentials_cleared", 0) + 1
+                logger.warning("[restore] SNMP credential set '%s': secrets could not be decrypted; re-enter them in Settings.", row.get("name"))
+            elif new_secrets != raw:
+                summary["channels_re_encrypted"] += 1
+            row["secrets"] = new_secrets
+            vals = [_prepare_column_val(row.get(c), target_cols.get(c, "varchar")) for c in usable]
+            # Names are unique: a set with the same name but another id (made on the target
+            # before the restore) is replaced by the backup's, which its endpoints point at.
+            await _execute_sql(conn, 'DELETE FROM "snmp_credentials" WHERE "name" = $1 AND "id" <> $2;',
+                               _prepare_column_val(row.get("name"), "varchar"), _prepare_column_val(row.get("id"), "uuid"))
+            sql = (f'INSERT INTO "snmp_credentials" ({col_names}) VALUES ({placeholders}) ON CONFLICT ("id") DO UPDATE SET {set_clause};'
+                   if set_clause else
+                   f'INSERT INTO "snmp_credentials" ({col_names}) VALUES ({placeholders}) ON CONFLICT ("id") DO NOTHING;')
+            await _execute_sql(conn, sql, *vals)
+            valid_snmp_credential_ids.add(str(row.get("id")))
+        summary["tables_restored"].append("snmp_credentials")
+
     # 5. Restore endpoints (Two-pass for self-referential manual_parent_id FK safety)
     if "endpoints" in config_data and "endpoints" in target_schema:
         cols, rows = config_data["endpoints"]
@@ -1315,6 +1450,11 @@ async def reconcile_and_restore_database(
 
             if "device_role" in usable:
                 row["device_role"] = _normalize_device_role(row.get("device_role"))
+
+            if "snmp_credential_id" in usable and row.get("snmp_credential_id") \
+                    and str(row["snmp_credential_id"]) not in valid_snmp_credential_ids:
+                row = dict(row)
+                row["snmp_credential_id"] = None
 
             parent_id = row.get("manual_parent_id")
             if "manual_parent_id" in usable and parent_id and str(parent_id) not in valid_endpoint_ids:
@@ -1378,11 +1518,15 @@ async def reconcile_and_restore_database(
         summary["tables_restored"].append("alert_channels")
 
     # 7. Restore remaining non-hypertable config tables (skipping ephemeral user_sessions)
-    for t in ["alert_rules", "alert_delivery_logs", "audit_logs", "endpoint_baseline_routes", "endpoint_diagnostic_traces", "endpoint_rca_incidents", "flow_path_observations", "flow_route_changes"]:
+    _transient_cols = {
+        "endpoint_baseline_routes": {"pending_hops", "pending_at", "recent_changes", "flapping_since", "last_logged_at"},
+    }
+    for t in ["alert_rules", "alert_delivery_logs", "audit_logs", "endpoint_baseline_routes", "endpoint_diagnostic_traces", "endpoint_rca_incidents", "flow_path_observations", "flow_route_changes", "endpoint_route_changes"]:
         if t in config_data and t in target_schema:
             cols, rows = config_data[t]
             target_cols = target_schema[t]
-            usable = [c for c in cols if c in target_cols]
+            skip_cols = _transient_cols.get(t, set())
+            usable = [c for c in cols if c in target_cols and c not in skip_cols]
             if not usable:
                 continue
             col_names = ", ".join(f'"{c}"' for c in usable)
@@ -1410,6 +1554,15 @@ async def reconcile_and_restore_database(
                 await _execute_batch(conn, sql, batch)
                 batch.clear()
             summary["tables_restored"].append(t)
+
+    # A backup from before v3.3.6 has no normal path: every restored path starts as both
+    # current and normal (as migration 0024 did for the live data).
+    if "endpoint_baseline_routes" in target_schema and "normal_hops" in target_schema["endpoint_baseline_routes"]:
+        await _execute_sql(
+            conn,
+            "UPDATE endpoint_baseline_routes SET normal_hops = hops, normal_since = COALESCE(normal_since, updated_at) "
+            "WHERE normal_hops IS NULL;",
+        )
 
     # 8. Stream Hypertables in Batches of 1,000 (Pass 2)
     if not skip_telemetry:
@@ -1604,6 +1757,8 @@ def main() -> None:
             print(f" Secrets Re-enc:     {summary['channels_re_encrypted']} channel secrets")
             if summary['channels_disabled'] > 0:
                 print(f" Channels Disabled:  {summary['channels_disabled']} (undecryptable secrets)")
+            if summary.get('snmp_credentials_cleared', 0) > 0:
+                print(f" SNMP Creds Cleared: {summary['snmp_credentials_cleared']} (undecryptable secrets)")
             if summary['password_reset_report']:
                 print(f" Temp Passwords:     {summary['temporary_password_users']} non-admin users -> {summary['password_reset_report']}")
                 print("                     Distribute these securely, then delete the file.")

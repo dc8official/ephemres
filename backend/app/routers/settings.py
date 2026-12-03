@@ -11,7 +11,7 @@ import base64
 import binascii
 import logging
 import socket
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from app.core.asgi import APIRouter, Depends, HTTPException
 from app.core.background import spawn
@@ -27,7 +27,12 @@ from app.routers.auth import get_current_user, require_admin
 from app.schemas import APIResponse
 from app.schemas.bandwidth import FlowPreflightResponse
 from app.services.driver_manager import driver_manager
-from app.services.runtime_settings import get_runtime_settings, refresh_runtime_settings, resolve as resolve_runtime_settings
+from app.services.runtime_settings import (
+    MAX_FLOW_SAMPLING_MULTIPLIER,
+    get_runtime_settings,
+    refresh_runtime_settings,
+    resolve as resolve_runtime_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -145,9 +150,23 @@ class SettingsUpdate(BaseModel):
     flow_netflow_port: Optional[int] = Field(default=None, ge=1, le=65535)
     flowNetflowPort: Optional[int] = Field(default=None, ge=1, le=65535)
     flow_ipfix_port: Optional[int] = Field(default=None, ge=1, le=65535)
+    flow_sflow_port: Optional[int] = Field(default=None, ge=1, le=65535)
     flowIpfixPort: Optional[int] = Field(default=None, ge=1, le=65535)
-    flow_sampling_multiplier: Optional[int] = Field(default=None, ge=1)
-    flowSamplingMultiplier: Optional[int] = Field(default=None, ge=1)
+    flow_sampling_multiplier: Optional[int] = Field(default=None, ge=1, le=MAX_FLOW_SAMPLING_MULTIPLIER)
+    flowSamplingMultiplier: Optional[int] = Field(default=None, ge=1, le=MAX_FLOW_SAMPLING_MULTIPLIER)
+    # Route discovery (v3.3.6): traceroutes at once (1-8), and hours between scheduled re-traces
+    # of each endpoint (6, 12 or 24 in the UI; the API takes 1-168).
+    discovery_parallel: Optional[int] = Field(default=None, ge=1, le=8)
+    rediscovery_hours: Optional[int] = Field(default=None, ge=1, le=168)
+    # Of those, how many may pass through the same router at once (1-3, build plan 11b).
+    discovery_per_router: Optional[int] = Field(default=None, ge=1, le=3)
+    # Traffic alerts on WAN links (v3.3.6 build plan 7.4).
+    traffic_alerts_enabled: Optional[bool] = None
+    traffic_alert_threshold_pct: Optional[int] = Field(default=None, ge=50, le=99)
+    traffic_alert_minutes: Optional[int] = Field(default=None, ge=5, le=60)
+    # SNMP poller (v3.3.6 build plan 8.3): on/off and the poll interval in seconds.
+    snmp_enabled: Optional[bool] = None
+    snmp_poll_seconds: Optional[Literal[30, 60, 120, 300]] = None
 
     model_config = ConfigDict(
         alias_generator=to_camel,
@@ -169,8 +188,17 @@ class SettingsPayload(BaseModel):
     flowNetflowPort: int
     flow_ipfix_port: int
     flowIpfixPort: int
+    flow_sflow_port: int
     flow_sampling_multiplier: int
     flowSamplingMultiplier: int
+    discovery_parallel: int = 2
+    rediscovery_hours: int = 24
+    discovery_per_router: int = 3
+    traffic_alerts_enabled: bool = False
+    traffic_alert_threshold_pct: int = 80
+    traffic_alert_minutes: int = 15
+    snmp_enabled: bool = False
+    snmp_poll_seconds: int = 60
 
     model_config = ConfigDict(
         alias_generator=to_camel,
@@ -252,8 +280,17 @@ async def _read_settings_dict(db: AsyncSession) -> dict[str, Any]:
         "flowNetflowPort": flow_nf_port,
         "flow_ipfix_port": flow_ipfix_port,
         "flowIpfixPort": flow_ipfix_port,
+        "flow_sflow_port": rt.flow_sflow_port,
         "flow_sampling_multiplier": flow_sampling,
         "flowSamplingMultiplier": flow_sampling,
+        "discovery_parallel": rt.discovery_parallel,
+        "rediscovery_hours": rt.rediscovery_hours,
+        "discovery_per_router": rt.discovery_per_router,
+        "traffic_alerts_enabled": rt.traffic_alerts_enabled,
+        "traffic_alert_threshold_pct": rt.traffic_alert_threshold_pct,
+        "traffic_alert_minutes": rt.traffic_alert_minutes,
+        "snmp_enabled": rt.snmp_enabled,
+        "snmp_poll_seconds": rt.snmp_poll_seconds,
     }
 
 
@@ -311,6 +348,8 @@ async def update_settings(
     session_timeout_val = payload.session_timeout
     lockout_val = payload.lockout_threshold
     alerting_val = payload.alerting_enabled
+    if alerting_val is None and payload.alertingEnabled is not None:
+        alerting_val = payload.alertingEnabled
 
     flow_ingestion_val = payload.flow_ingestion_enabled
     if flow_ingestion_val is None and payload.flowIngestionEnabled is not None:
@@ -329,6 +368,7 @@ async def update_settings(
         ready, err_msg = await check_flow_prerequisites(
             payload.flow_netflow_port or payload.flowNetflowPort,
             payload.flow_ipfix_port or payload.flowIpfixPort,
+            payload.flow_sflow_port,
         )
         if not ready:
             raise HTTPException(
@@ -355,6 +395,23 @@ async def update_settings(
     if lockout_val is not None:
         await _upsert_setting(db, "lockout_threshold", str(lockout_val))
 
+    if payload.discovery_parallel is not None:
+        await _upsert_setting(db, "discovery_parallel", str(payload.discovery_parallel))
+    if payload.rediscovery_hours is not None:
+        await _upsert_setting(db, "rediscovery_hours", str(payload.rediscovery_hours))
+    if payload.discovery_per_router is not None:
+        await _upsert_setting(db, "discovery_per_router", str(payload.discovery_per_router))
+    if payload.traffic_alerts_enabled is not None:
+        await _upsert_setting(db, "traffic_alerts_enabled", "true" if payload.traffic_alerts_enabled else "false")
+    if payload.traffic_alert_threshold_pct is not None:
+        await _upsert_setting(db, "traffic_alert_threshold_pct", str(payload.traffic_alert_threshold_pct))
+    if payload.traffic_alert_minutes is not None:
+        await _upsert_setting(db, "traffic_alert_minutes", str(payload.traffic_alert_minutes))
+    if payload.snmp_enabled is not None:
+        await _upsert_setting(db, "snmp_enabled", "true" if payload.snmp_enabled else "false")
+    if payload.snmp_poll_seconds is not None:
+        await _upsert_setting(db, "snmp_poll_seconds", str(payload.snmp_poll_seconds))
+
     if alerting_val is not None:
         await _upsert_setting(db, "alerting_enabled", "true" if alerting_val else "false")
 
@@ -376,6 +433,12 @@ async def update_settings(
     if flow_ipfix_val is not None:
         await _upsert_setting(db, "flow_ipfix_port", str(flow_ipfix_val))
 
+    # Snake case only: the camelCase twins above are kept for old clients, and no client older
+    # than this setting exists.
+    flow_sflow_val = payload.flow_sflow_port
+    if flow_sflow_val is not None:
+        await _upsert_setting(db, "flow_sflow_port", str(flow_sflow_val))
+
     flow_sampling_val = payload.flow_sampling_multiplier
     if flow_sampling_val is None and payload.flowSamplingMultiplier is not None:
         flow_sampling_val = payload.flowSamplingMultiplier
@@ -394,6 +457,7 @@ async def update_settings(
     ports_changed = (
         (flow_nf_val is not None and int(flow_nf_val) != current_settings.get("flow_netflow_port"))
         or (flow_ipfix_val is not None and int(flow_ipfix_val) != current_settings.get("flow_ipfix_port"))
+        or (flow_sflow_val is not None and int(flow_sflow_val) != current_settings.get("flow_sflow_port"))
     )
     if ports_changed and flow_ingestion_val is None and current_flow_enabled:
         spawn(manage_flow_service(enable=True), "manage_flow_service")
@@ -491,7 +555,8 @@ async def update_organization_settings(
     return APIResponse.success(data=branding)
 
 
-async def _run_flow_check(netflow_port: Optional[int] = None, ipfix_port: Optional[int] = None) -> FlowPreflightResponse:
+async def _run_flow_check(netflow_port: Optional[int] = None, ipfix_port: Optional[int] = None,
+                          sflow_port: Optional[int] = None) -> FlowPreflightResponse:
     """Checks what ephemres-flowd needs to run: FastStore opens (flowd stops at start-up
     without it), and the UDP ports it will listen on are free. rmem_max below 2 MB is reported
     but does not fail the check: flowd still runs, it just drops packets sooner under load."""
@@ -509,7 +574,8 @@ async def _run_flow_check(netflow_port: Optional[int] = None, ipfix_port: Option
     # config.toml, or the ones being saved right now. Checking config.toml's tested the wrong
     # ports once an admin had changed them.
     rt = get_runtime_settings()
-    ports = (netflow_port or rt.flow_netflow_port, ipfix_port or rt.flow_ipfix_port)
+    ports = (netflow_port or rt.flow_netflow_port, ipfix_port or rt.flow_ipfix_port,
+             sflow_port or rt.flow_sflow_port)
     flow_bind = getattr(app_cfg.flow, "bind_host", "0.0.0.0")
     port_conflicts = await _udp_port_conflicts(flow_bind, ports)
     udp_ports_ok = len(port_conflicts) == 0
@@ -546,9 +612,10 @@ async def _run_flow_check(netflow_port: Optional[int] = None, ipfix_port: Option
     )
 
 
-async def check_flow_prerequisites(netflow_port: Optional[int] = None, ipfix_port: Optional[int] = None) -> tuple[bool, str]:
+async def check_flow_prerequisites(netflow_port: Optional[int] = None, ipfix_port: Optional[int] = None,
+                                   sflow_port: Optional[int] = None) -> tuple[bool, str]:
     """The flow preflight as (ready, message), for PATCH /settings."""
-    res = await _run_flow_check(netflow_port, ipfix_port)
+    res = await _run_flow_check(netflow_port, ipfix_port, sflow_port)
     return res.ready, res.message
 
 

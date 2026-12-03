@@ -36,6 +36,7 @@ def test_resolve_prefers_db_values_over_config():
             "flow_sampling_multiplier": "100",
             "flow_netflow_port": "9995",
             "flow_ipfix_port": "4740",
+            "flow_sflow_port": "6344",
         }
     )
     assert rt.session_timeout_minutes == 45
@@ -44,6 +45,7 @@ def test_resolve_prefers_db_values_over_config():
     assert rt.flow_sampling_multiplier == 100
     assert rt.flow_netflow_port == 9995
     assert rt.flow_ipfix_port == 4740
+    assert rt.flow_sflow_port == 6344
 
 
 def test_resolve_falls_back_to_config_for_missing_or_invalid_rows():
@@ -64,16 +66,20 @@ def test_refresh_keeps_previous_snapshot_on_db_error():
 
 
 # --- session_timeout --------------------------------------------------------------------------
+# From v3.3.6 the global session_timeout no longer sets the token's life: each account has its
+# own idle timeout, enforced by the session store, and the token lasts until the session's
+# absolute end plus a grace (services/session_policy.py). The key is still accepted by the
+# settings API for older clients and restored backups.
 
 
-def test_access_token_expiry_follows_session_timeout():
+@pytest.mark.parametrize("role, hours", [("ADMIN", 12 + 1), ("VIEWER", 7 * 24 + 1)])
+def test_access_token_expiry_follows_the_role_not_session_timeout(role, hours):
     from app.services.auth_service import create_access_token, decode_access_token
 
     _with(session_timeout_minutes=15)
-    token = create_access_token(user_id="u1", username="alice", role_name="ADMIN")
+    token = create_access_token(user_id="u1", username="alice", role_name=role)
     claims = decode_access_token(token)
-    lifetime = claims["exp"] - claims["iat"]
-    assert lifetime == 15 * 60
+    assert claims["exp"] - claims["iat"] == hours * 3600
 
 
 # --- lockout_threshold ------------------------------------------------------------------------
@@ -258,3 +264,44 @@ def test_flow_buffer_limit_caps_conversations_held_while_the_database_is_down():
     assert len(agg._accumulator) == 3
     assert agg.flows_dropped_memory == 2
     assert agg.flows_ingested == 6
+
+
+def test_traces_through_one_router_default_to_three_and_stay_within_1_to_3():
+    # Build plan 11b: Kenneth set the default to 3 (2026-11-15); a site whose traces come back
+    # with gaps can lower it to 1.
+    from app.services.runtime_settings import resolve
+
+    assert resolve({}).discovery_per_router == 3
+    assert resolve({"discovery_per_router": "1"}).discovery_per_router == 1
+    for bad in ("0", "4", "two"):
+        assert resolve({"discovery_per_router": bad}).discovery_per_router == 3
+
+
+def test_the_sampling_multiplier_has_an_upper_bound():
+    """First-phase review L3: any number was accepted, and every unsampled flow's bytes are
+    multiplied by it. Above 1 in 1,000,000 the API refuses it, and a stored one is not used."""
+    import pytest
+
+    from app.core.schema import ValidationError
+    from app.routers.settings import SettingsUpdate
+    from app.services.runtime_settings import MAX_FLOW_SAMPLING_MULTIPLIER, resolve
+
+    assert SettingsUpdate(flow_sampling_multiplier=MAX_FLOW_SAMPLING_MULTIPLIER).flow_sampling_multiplier == 1_000_000
+    with pytest.raises(ValidationError):
+        SettingsUpdate(flow_sampling_multiplier=MAX_FLOW_SAMPLING_MULTIPLIER + 1)
+    assert resolve({"flow_sampling_multiplier": "1000"}).flow_sampling_multiplier == 1000
+    # A value saved before the bound existed: the default, not the stored number.
+    assert resolve({"flow_sampling_multiplier": "5000000"}).flow_sampling_multiplier == resolve({}).flow_sampling_multiplier
+
+
+def test_settings_update_camel_case_consistency():
+    import pytest
+    from app.core.schema import ValidationError
+    from app.routers.settings import SettingsUpdate
+    from app.services.runtime_settings import MAX_FLOW_SAMPLING_MULTIPLIER
+
+    with pytest.raises(ValidationError):
+        SettingsUpdate(flowSamplingMultiplier=MAX_FLOW_SAMPLING_MULTIPLIER + 1)
+
+    p = SettingsUpdate(alertingEnabled=False)
+    assert p.alertingEnabled is False

@@ -1,4 +1,4 @@
-# Ephemres Troubleshooting & Disaster Recovery Guide — Version 3.3.5
+# Ephemres Troubleshooting & Disaster Recovery Guide — Version 3.3.6
 
 This guide provides systematic diagnostic steps, platform logging architecture specifications, log triage procedures, and solutions for operational issues encountered when running Ephemres in production.
 
@@ -8,19 +8,20 @@ This guide provides systematic diagnostic steps, platform logging architecture s
 
 Ephemres incorporates a dual-logging architecture: all standard console output is captured by `systemd-journald`, while automated auto-rotating file handlers mirror structured logs directly to `/var/log/ephemres/` with strict storage quotas (logging to console only if `/var/log/ephemres` is not writable).
 
-### A. The 6 Core Log Streams
+### A. The 7 Core Log Streams
 
 | Log Stream | Destination / Location | Description & Contents | Default Retention / Rotation |
 | :--- | :--- | :--- | :--- |
 | **API Server Daemon** | `journalctl -u ephemres-api`<br>`/var/log/ephemres/ephemres-api.log` | Native ASGI REST request logs, authentication events, session validation, route handling, settings updates, and background workers. | 10 MB per file, 5 rotated backups (max 60 MB total). |
 | **Monitoring Engine** | `journalctl -u ephemres-engine`<br>`/var/log/ephemres/ephemres-engine.log` | 60-second ICMP sweep cycles (5 pings @ 8.0s), route traceroutes, RCA analysis, gap detection, and state transitions. | 10 MB per file, 5 rotated backups (max 60 MB total). |
-| **Flow Collector Daemon** *(v3.2.0+)* | `journalctl -u ephemres-flowd`<br>`/var/log/ephemres/ephemres-flowd.log` | Passive NetFlow v5/v9 and IPFIX UDP packet decoding, template caching, and in-memory aggregation to TimescaleDB. | 10 MB per file, 5 rotated backups (max 60 MB total). |
+| **Flow Collector Daemon** *(v3.2.0+)* | `journalctl -u ephemres-flowd`<br>`/var/log/ephemres/ephemres-flowd.log` | Passive NetFlow v5/v9, IPFIX, and sFlow v5 UDP packet decoding, template caching, and in-memory aggregation to TimescaleDB. | 10 MB per file, 5 rotated backups (max 60 MB total). |
+| **SNMP Poller Daemon** *(v3.3.6+)* | `journalctl -u ephemres-snmpd`<br>`/var/log/ephemres/ephemres-snmpd.log` | SNMPv2c/v3 interface status, counters, LLDP/CDP neighbours, reboot clocks, and per-device quirk profiling. | 10 MB per file, 5 rotated backups (max 60 MB total). |
 | **Platform Error Aggregator** | `/var/log/ephemres/error.log` | Unified platform-wide sink capturing all `ERROR` and `CRITICAL` log records across all Ephemres Python components. | 10 MB per file, 3 rotated backups (max 40 MB total). |
 | **Reverse Proxy (Nginx)** | `/var/log/nginx/access.log`<br>`/var/log/nginx/error.log` | Inbound client HTTP requests, TLS termination, SSE long-polling connection lifecycle, and upstream proxy dispatch. | Managed by system `logrotate` (daily / weekly compression). |
 | **Database & Cache Services** | `journalctl -u postgresql`<br>`/run/ephemres/ephemres_faststore_*.sqlite3` (`/dev/shm` fallback) | PostgreSQL query execution, TimescaleDB hypertable compression jobs, connection pool metrics, and FastStore In-RAM IPC WAL engine state. | Managed by PostgreSQL engine and FastStore RAM lifecycle. |
 
 > [!NOTE]
-> **Total Log Footprint Ceiling**: Application file logging in `/var/log/ephemres/` is bounded to a maximum ceiling of **$\sim$220 MB** across all services combined (3 service logs $\times$ 60 MB + 40 MB error log), preventing disk exhaustion on lean edge or VPS instances.
+> **Total Log Footprint Ceiling**: Application file logging in `/var/log/ephemres/` is bounded to a maximum ceiling of **$\sim$280 MB** across all services combined (4 service logs $\times$ 60 MB + 40 MB error log), preventing disk exhaustion on lean edge or VPS instances.
 
 ---
 
@@ -32,8 +33,8 @@ Stream multiple platform daemons concurrently in a single terminal window:
 # Concurrently follow API and Engine daemons in real-time
 sudo journalctl -u ephemres-api -u ephemres-engine -f
 
-# Include Flow Collector daemon (v3.2.0+)
-sudo journalctl -u ephemres-api -u ephemres-engine -u ephemres-flowd -f
+# Include Flow Collector and SNMP Poller daemons (v3.3.6+)
+sudo journalctl -u ephemres-api -u ephemres-engine -u ephemres-flowd -u ephemres-snmpd -f
 ```
 
 #### 2. Filtering by Severity Level
@@ -81,6 +82,10 @@ sudo tail -n 100 /var/log/nginx/access.log | awk '{print $7, $9}'
 | **Probe sweeps failing with permission errors** | `journalctl -u ephemres-engine` | `Operation not permitted`, `socket.error: [Errno 1]` | Check the unit's `AmbientCapabilities` (Section 2.A). |
 | **Services fail to start: `Insecure configuration`** or systemd `Failed to load environment files` | `journalctl -u ephemres-api` | `the JWT signing key is the default development secret`, `shorter than 32 characters`, `ephemres.env: No such file` | `/etc/ephemres/ephemres.env` is missing, unreadable by `ephemres`, or lacks `EPHEMRES_SECRET_KEY`. Restore it from the backup's `.key` file (keep the same key, or saved alert channel secrets cannot be decrypted), `chmod 600`, `chown ephemres:ephemres`. |
 | **Account locked / HTTP 403 on login** | `/var/log/ephemres/ephemres-api.log` | `Account temporarily locked`, `record_failed_attempt` | Wait 15 minutes for the lockout to expire, or reset `admin` with `reset-admin-password.sh` (Sections 2.B and 2.C). |
+| **Saving or signing in fails with HTTP 403 "came from another site's page"** (v3.3.6) | `/var/log/ephemres/ephemres-api.log` | `Refused POST`, `sent from` | The page was opened under an address the API does not count as its own (Section 2.M). |
+| **Traffic page: "Could not load ..." or "The server is busy with other Traffic queries"** (v3.3.6) | `/var/log/ephemres/ephemres-api.log` | `504`, `503`, `took too long` | Pick a shorter window, close extra Traffic tabs (Section 2.N). |
+| **A router's traffic missing, or flow records dropped** (v3.3.6) | `journalctl -u ephemres-flowd` | `left out`, `refused`, `clock of flow exporter` | See [Flow guide §7](netflow-guide.md): a wrong router clock, or an export with impossible values. |
+| **API answers 400 "NUL character" or 422 "64-bit integer"** (v3.3.6) | browser or script output | `%00`, `Input should be a 64-bit integer` | The request itself is wrong (a `%00` in the address, a page number beyond 2,000,000,000). Fix the client. |
 | **Live SSE cards not updating / split-brain** | `/var/log/ephemres/ephemres-api.log` | `TelemetryRelay: listener error`, `FastStoreEventBroker` | Verify PostgreSQL `LISTEN` or FastStore in-memory IPC state (`/run/ephemres`). |
 | **Historical charts or SLA blank** | `/var/log/ephemres/ephemres-api.log` | `timedatectl`, `clock skew`, `unknown_seconds` | Synchronize NTP clock and timezone (Section 2.G). |
 
@@ -108,7 +113,7 @@ sudo tail -n 100 /var/log/nginx/access.log | awk '{print $7, $9}'
   Do not `setcap` the Python interpreter: the venv `python3` resolves to the system-wide interpreter, so the capability would apply to every Python process on the host.
 
 ### B. User Account Temporarily Locked Out (HTTP 403)
-* **Cause**: Repeated failed logins for one username from one client IP (5 by default; set **Lockout Threshold** under **Admin Settings → Security & Discovery**) trigger a 15-minute lockout scoped to that `IP:username` pair. The failure counter resets after 30 minutes without further failures.
+* **Cause**: Repeated failed logins for one username from one client IP (5 by default; set **Lockout Threshold** under **Admin Settings → Users & access → Sign-in protection**) trigger a 15-minute lockout scoped to that `IP:username` pair. The failure counter resets after 30 minutes without further failures.
 * **Fix**:
   - Wait 15 minutes for the lockout to expire, or log in from a different client IP. Lockouts are shared by all API workers and survive service restarts; to lift one early: `sudo -u postgres psql -d netmon -c "DELETE FROM auth_login_failures WHERE lock_key LIKE '%:admin'"`.
   - HTTP 429 instead of 403 comes from the Nginx sign-in rate limit (10 a minute per address): wait a minute.
@@ -124,7 +129,7 @@ sudo tail -n 100 /var/log/nginx/access.log | awk '{print $7, $9}'
   # Or run without arguments and press Enter at the prompt to auto-generate a random password
   sudo /opt/ephemres/deploy/reset-admin-password.sh
   ```
-  The `admin` account must change the password at the next login. To reset any other user, sign in as an administrator and use **Admin Settings → User Governance → Reset Password**.
+  The `admin` account must change the password at the next login. To reset any other user, sign in as an administrator and use **Admin Settings → Users & access → Reset Password**.
 
 ### D. TimescaleDB Chunk Compression Verification
 * **Check Compression Status**:
@@ -258,12 +263,13 @@ sudo tail -n 100 /var/log/nginx/access.log | awk '{print $7, $9}'
 
 ### J. PostgreSQL Connections: Busy Pool or Too Many Clients
 Each Ephemres process keeps a pool of database connections: every API worker 10 (set in
-`ephemres-api.service`), and the engine and flowd `database.pool_size + database.max_overflow`
-(20 by default) plus one each. On top of its pool an API worker holds up to five connections
-that listen for live events, and the one worker that sends alerts two more (with Performance
-Mode on it is one per worker, but a worker goes back to five whenever FastStore is
-unreachable, so the startup check counts five). With the default 2 workers that is at most 74
-connections, against PostgreSQL's default `max_connections = 100` (3 reserved for superusers).
+`ephemres-api.service`), the engine and flowd `database.pool_size + database.max_overflow`
+(20 by default) plus one each, and `ephemres-snmpd` 5 (`EPHEMRES_PROCESS=snmpd`) plus one (6).
+On top of its pool an API worker holds up to five connections that listen for live events, and the
+one worker that sends alerts two more (with Performance Mode on it is one per worker, but a worker
+goes back to five whenever FastStore is unreachable, so the startup check counts five). With the
+default 2 workers that is at most 80 connections, against PostgreSQL's default `max_connections = 100`
+(3 reserved for superusers).
 
 * **Symptoms**:
   - At API startup the log warns `Database connection budget exceeded: ...`, naming the numbers.
@@ -278,8 +284,8 @@ connections, against PostgreSQL's default `max_connections = 100` (3 reserved fo
     slow query is holding them.
 * **Cause**:
   - **Too many clients:** the pools together exceed `max_connections`, typically after raising
-    `EPHEMRES_API_WORKERS` (three workers fit the default 100 with the engine's and flowd's
-    pools, at 89 connections; a fourth does not, at 104).
+    `EPHEMRES_API_WORKERS` (three workers fit the default 100 with the engine's, flowd's, and
+    snmpd's pools, at 95 connections; a fourth does not, at 110).
   - **Busy pool:** the pool is full of connections waiting on something else.
 * **Fix**:
   1. See who holds connections and what they wait on:
@@ -328,9 +334,9 @@ connections, against PostgreSQL's default `max_connections = 100` (3 reserved fo
      `FastStore database ... is corrupt ... but other processes still use it`. A locked file is never recreated: it is waited for.
      To recreate the files by hand, stop every service first:
      ```bash
-     sudo systemctl stop ephemres-api ephemres-engine ephemres-flowd
+     sudo systemctl stop ephemres-api ephemres-engine ephemres-flowd ephemres-snmpd
      sudo rm -f /run/ephemres/ephemres_faststore* /dev/shm/ephemres_faststore*
-     sudo systemctl start ephemres-api ephemres-engine ephemres-flowd
+     sudo systemctl start ephemres-api ephemres-engine ephemres-flowd ephemres-snmpd
      ```
 
 ### Database outages
@@ -374,6 +380,24 @@ Each thread's stack follows. The stuck one is the thread whose frames run throug
 * **What it costs**: on a server with a long history, most of the affected periods are in compressed storage (older than 7 days). Correcting them makes the database decompress and rewrite that part of the history. It takes longer and temporarily uses extra disk space; the next compression job compresses it again. The check in step 1 tells you how many periods are affected, so you can choose a quiet time, or use `--since` to limit the work. Take a backup first if you want to be able to go back (see section 3).
 * **The upgrade tells you**: when an upgrade to v3.3.5 or later finds such periods, its last lines say so with the command for step 1. If it says nothing, there is nothing to correct.
 
+### M. Changes Refused with HTTP 403: "came from another site's page" (v3.3.6)
+Since v3.3.6 the API refuses a change (`POST`, `PUT`, `PATCH`, `DELETE`) that a browser sends from a page whose address is not the API's own. This stops another website from acting on a signed-in user's session.
+
+* **Symptoms**: signing in or saving anything fails; the API log has
+  `Refused POST /api/v1/auth/login sent from https://other.example (Host: monitor.example). If that is this server's own page, add it to api.allowed_origins.`
+* **Causes and fixes**:
+  1. **The front end is served from another address than the API** (a separate host, or a reverse proxy in front that rewrites the `Host` header). Either make the proxy pass the original host (`proxy_set_header Host $host;`, as the shipped nginx site does), or add the page's address to `[api] allowed_origins` in `/etc/ephemres/config.toml` (scheme, host and port exactly as in the browser's address bar) and restart `ephemres-api`.
+  2. **A development setup** where the dev server rewrites the host. The shipped `frontend/vite.config.js` passes it on (`changeOrigin: false`); a custom proxy has to do the same.
+  3. **The log names a site you do not know.** Then the refusal did its job: a page on that site tried to change something with a signed-in user's session. Nothing was changed.
+* Scripts are not affected: a request without an `Origin` header passes.
+
+### N. Traffic Page: Figures Could Not Be Loaded, or "The Server Is Busy" (v3.3.6)
+The Traffic page loads each of its parts on its own and names the ones that failed.
+
+* **"the server took too long to answer for this period"** (HTTP 504): one query passed the 10-second limit. Pick a shorter window, or narrow the page with the filter or the device picker. On a large network the 7-day conversations view is the heaviest.
+* **"The server is busy with other Traffic queries"** (HTTP 503 after a 20-second wait): the heavy Traffic views take turns on the database, a quarter of each API worker's connection pool at a time (2 per worker with the service's default `EPHEMRES_API_DB_POOL=10`), so the dashboard and alerts keep their connections. Close Traffic tabs that sit on a long window; each asks again every minute.
+* If either persists on short windows, check the database (Section 2.J) and what flowd stores per minute ([Flow guide §7](netflow-guide.md)): very many distinct conversations per minute make every Traffic query slower.
+
 ---
 
 ## 3. Database Disaster Recovery
@@ -398,7 +422,7 @@ sudo bash /opt/ephemres/deploy/restore.sh \
 Following any restoration or major incident, verify platform health across all layers:
 ```bash
 # 1. Daemon service health
-sudo systemctl status ephemres-api ephemres-engine ephemres-flowd nginx
+sudo systemctl status ephemres-api ephemres-engine ephemres-flowd ephemres-snmpd nginx
 
 # 2. REST API & schema version response
 curl -s http://127.0.0.1:8000/api/v1/health | jq .

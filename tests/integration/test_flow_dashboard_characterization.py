@@ -97,17 +97,19 @@ def test_overview_counts_last_five_minutes(api_client, run_sql):
     _seed(run_sql)
     ov = _data(api_client.get("/api/v1/bandwidth/overview"))
 
-    # Ingress = rows whose destination is a known endpoint, egress = rows whose source is.
-    # CHARACTERIZATION: the A->B row (3 MB) counts in both, so ingress + egress exceed the total.
-    assert ov["total_ingress_bps"] == pytest.approx(15_003_000 * 8 / 300)
-    assert ov["total_egress_bps"] == pytest.approx(9_000_000 * 8 / 300)
-    assert ov["total_ingress_pps"] == pytest.approx(12_050 / 300, abs=0.01)
-    assert ov["total_egress_pps"] == pytest.approx(8_000 / 300, abs=0.01)
+    # CHANGED IN v3.3.6 PHASE 5 (review P3): directions follow the Traffic zones rule
+    # (internal = monitored or private). Ingress was "towards a monitored endpoint", so the A->B
+    # row counted in both ingress and egress; it is now internal, on its own.
+    assert ov["total_ingress_bps"] == pytest.approx(12_003_000 * 8 / 300)
+    assert ov["total_egress_bps"] == pytest.approx(6_000_000 * 8 / 300)
+    assert ov["total_internal_bps"] == pytest.approx(3_000_000 * 8 / 300)
+    assert ov["total_ingress_pps"] == pytest.approx(9_050 / 300, abs=0.01)
+    assert ov["total_egress_pps"] == pytest.approx(5_000 / 300, abs=0.01)
     assert ov["avg_packet_size"] == 22_203_000 // 18_050
     assert ov["total_flows_count"] == 95
     assert ov["active_exporters_count"] == 1
     assert ov["anomaly_flows_count"] == 50  # SYN-only scanner row
-    # CHANGED IN v3.4 PHASE 1: transit (no monitored endpoint on either side) is its own figure.
+    # Transit: neither end internal (8.8.8.8 -> 1.1.1.1).
     assert ov["total_transit_bps"] == pytest.approx(1_200_000 * 8 / 300)
     assert ov["total_transit_pps"] == pytest.approx(1_000 / 300, abs=0.01)
     assert ov["window_seconds"] == 300
@@ -131,9 +133,11 @@ def test_fleet_series_reports_transit_separately(api_client, run_sql):
     by_ts = {datetime.datetime.fromisoformat(p["timestamp"]): p for p in points}
     assert set(by_ts) == {m1, m2}
 
+    # CHANGED IN v3.3.6 PHASE 5 (review P3): the zones rule, with internal traffic on its own.
     p1 = by_ts[m1]
-    assert p1["ingress_bps"] == pytest.approx(15_003_000 * 8 / 60)
-    assert p1["egress_bps"] == pytest.approx(9_000_000 * 8 / 60)
+    assert p1["ingress_bps"] == pytest.approx(12_003_000 * 8 / 60)
+    assert p1["egress_bps"] == pytest.approx(6_000_000 * 8 / 60)
+    assert p1["internal_bps"] == pytest.approx(3_000_000 * 8 / 60)
     assert p1["flows_per_sec"] == pytest.approx(75 / 60, abs=0.01)
     assert p1["transit_bps"] == 0
 
@@ -147,9 +151,10 @@ def test_fleet_series_reports_transit_separately(api_client, run_sql):
 
 def test_hourly_window_includes_fresh_data(api_client, run_sql):
     _seed(run_sql)
-    # CHANGED IN v3.4 PHASE 2 (migration 0014): flow_hourly_rollups uses real-time aggregation,
+    # CHANGED IN v3.4 PHASE 2 (migration 0014): the hourly tier uses real-time aggregation,
     # so minutes the refresh policy has not materialized yet still reach the 24h window.
-    # Before, this list was empty until the next hourly refresh.
+    # Before, this list was empty until the next hourly refresh. Since v3.3.6 phase 5 the fleet
+    # series reads flow_conversation_hourly_rollups (addresses, for the zones rule).
     series = _data(api_client.get("/api/v1/bandwidth/traffic-series", params={"window": "24h"}))
     assert (series["bucket_seconds"], series["directional"]) == (3600, True)
     points = series["points"]
@@ -159,8 +164,9 @@ def test_hourly_window_includes_fresh_data(api_client, run_sql):
         return sum(p[key] for p in points) * 3600 / 8
 
     # bps is rounded to 2 decimals per point, so allow a few bytes of drift.
-    assert total("ingress_bps") == pytest.approx(15_003_000, abs=10)
-    assert total("egress_bps") == pytest.approx(9_000_000, abs=10)
+    assert total("ingress_bps") == pytest.approx(12_003_000, abs=10)
+    assert total("egress_bps") == pytest.approx(6_000_000, abs=10)
+    assert total("internal_bps") == pytest.approx(3_000_000, abs=10)
     assert total("transit_bps") == pytest.approx(1_200_000, abs=10)
 
 
@@ -215,8 +221,11 @@ def test_interfaces_rates_cover_the_time_with_data(api_client, run_sql):
     assert wan["out_bps"] == pytest.approx(3_000_000 * 8 / covered, rel=0.02)
     # Busiest minute and 95th percentile minute (idle minutes count as 0).
     assert wan["in_peak_bps"] == pytest.approx(9_000_000 * 8 / 60)
-    slots = -(-covered // 60)
-    assert wan["in_p95_bps"] == pytest.approx(percentile_with_idle([9_000_000], slots) * 8 / 60, rel=0.02)
+    # The API reports covered_seconds truncated to whole seconds, but counts minutes from the exact
+    # value: just past a minute boundary (120.4 s, shown as 120) it has one more slot than the
+    # truncated figure gives. Either count is right for that second (this failed now and then).
+    p95 = {percentile_with_idle([9_000_000], -(-c // 60)) * 8 / 60 for c in (covered, covered + 1)}
+    assert any(wan["in_p95_bps"] == pytest.approx(v, rel=0.02) for v in p95), (wan["in_p95_bps"], p95)
     assert wan["peak_utilization_percentage"] == pytest.approx(1.2)
     assert wan["speed_configured"] is True
     assert wan["is_active"] is True
@@ -267,11 +276,13 @@ def test_top_talkers_and_conversations(api_client, run_sql):
     assert {t["ip_address"] for t in talkers[3:]} == {TRANSIT_SRC_IP, TRANSIT_DST_IP, SCANNER_IP}
 
     convs = data["top_conversations"]
-    assert [c["total_bytes"] for c in convs] == [12_000_000, 6_000_000, 3_000_000, 1_200_000, 3_000]
-    db_conv = convs[2]
+    # CHANGED IN v3.3.6 (C3): request and reply in one row; the 443 pair is 12 MB in + 6 MB out.
+    assert [c["total_bytes"] for c in convs] == [18_000_000, 3_000_000, 1_200_000, 3_000]
+    assert (convs[0]["src_ip"], convs[0]["src_bytes"], convs[0]["dst_bytes"]) == (HOST_A_IP, 6_000_000, 12_000_000)
+    db_conv = convs[1]
     assert (db_conv["src_hostname"], db_conv["dst_hostname"], db_conv["dst_port"]) == ("app-a", "db-b", 5432)
     assert (db_conv["dscp"], db_conv["dscp_label"]) == (46, "EF (VoIP)")
-    scan = convs[4]
+    scan = convs[3]
     assert (scan["protocol"], scan["anomaly_hint"]) == ("TCP", "SYN_ONLY")
     assert convs[0]["anomaly_hint"] is None
 
@@ -344,35 +355,43 @@ def _conversations(api_client, **params):
 def test_conversations_counts_cover_every_match(api_client, run_sql):
     _seed(run_sql)
     page = _conversations(api_client, limit=2)
-    # Counts are over all five conversations, not the two returned.
-    assert page["counts"] == {"all": 5, "anomalies": 1, "qos": 1, "bulk": 3}
-    assert page["total"] == 5
-    assert [c["total_bytes"] for c in page["items"]] == [12_000_000, 6_000_000]
-    assert page["items"][0]["dst_hostname"] == "app-a"
+    # Counts are over all four conversations (request and reply paired, v3.3.6), not the two
+    # returned.
+    # CHANGED IN v3.3.6 PHASE 5 (review C2): Bulk also needs a steady flow (80% of the window,
+    # 1 Mb/s on average). Each conversation here lasts one minute of the hour, so none is bulk;
+    # test_traffic_counts_and_names.py covers the rule.
+    assert page["counts"] == {"all": 4, "anomalies": 1, "qos": 1, "bulk": 0}
+    assert page["total"] == 4
+    assert [c["total_bytes"] for c in page["items"]] == [18_000_000, 3_000_000]
+    assert page["items"][0]["src_hostname"] == "app-a"  # the inside address first
 
     second = _conversations(api_client, limit=2, offset=2)
-    assert [c["total_bytes"] for c in second["items"]] == [3_000_000, 1_200_000]
+    assert [c["total_bytes"] for c in second["items"]] == [1_200_000, 3_000]
 
 
 def test_conversations_server_filters(api_client, run_sql):
     _seed(run_sql)
     by_ip = _conversations(api_client, ip=HOST_B_IP)
-    assert {(c["src_ip"], c["dst_port"]) for c in by_ip["items"]} == {(HOST_A_IP, 5432), (SCANNER_IP, 22)}
+    # The inside address first: host B for the scan aimed at it.
+    assert {(c["src_ip"], c["dst_port"]) for c in by_ip["items"]} == {(HOST_A_IP, 5432), (HOST_B_IP, 22)}
     assert by_ip["counts"]["all"] == 2
 
     by_port = _conversations(api_client, port=443)
-    assert by_port["total"] == 2
+    assert by_port["total"] == 1  # the request and its reply
 
     by_dscp = _conversations(api_client, dscp=46)
     assert [c["dst_port"] for c in by_dscp["items"]] == [5432]
 
     anomalies = _conversations(api_client, quick="anomalies")
-    assert [(c["src_ip"], c["anomaly_hint"]) for c in anomalies["items"]] == [(SCANNER_IP, "SYN_ONLY")]
+    assert [(c["dst_ip"], c["anomaly_hint"]) for c in anomalies["items"]] == [(SCANNER_IP, "SYN_ONLY")]
 
-    # Bulk = average packet >= 1100 B: both 443 flows (1333 and 1200 B) and the transit DNS
-    # flow (1200 B); the A->B database flow averages 1000 B.
+    # CHANGED IN v3.3.6 PHASE 5 (review C2): large packets alone (both 443 flows at 1333 and
+    # 1200 B, the transit DNS flow at 1200 B) no longer make a conversation bulk; one minute of
+    # the hour is not a steady flow. They are "Download" when they also carry 10+ packets a flow.
     bulk = _conversations(api_client, quick="bulk")
-    assert sorted(c["avg_packet_size"] for c in bulk["items"]) == [1200, 1200, 1333]
+    assert bulk["items"] == []
+    profiles = {c["avg_packet_size"]: c["traffic_profile"] for c in _conversations(api_client)["items"]}
+    assert profiles[1333] == "Download"
 
     by_flows = _conversations(api_client, sort="flows", limit=1)
     assert by_flows["items"][0]["flow_count"] == 50

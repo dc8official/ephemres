@@ -84,6 +84,14 @@
       </div>
     </div>
 
+    <!-- Shared endpoint filter (v3.3.6): the summary, CSV and PDF cover only what it matches,
+         picked by each endpoint's site, location and tags as assigned now. -->
+    <FilterBar :state="filterState">
+      <span v-if="filterState.isActive.value" class="filter-note text-muted">
+        Reports use each endpoint's current site, location and tags.
+      </span>
+    </FilterBar>
+
     <!-- Error Alert -->
     <div v-if="error" class="alert-error" role="alert">
       {{ error }}
@@ -126,46 +134,38 @@
           <h3>Fleet Availability & SLA Performance</h3>
           <p class="table-sub">Individual uptime percentage, outage incident counts, and operational duration</p>
         </div>
-        <div class="table-search-box">
-          <input 
-            type="text" 
-            v-model="searchQuery" 
-            placeholder="Search by hostname or IP..." 
-            class="search-input"
-          />
-        </div>
       </div>
 
       <div class="table-responsive">
         <table class="dense-table" aria-label="Fleet Availability Table">
           <thead>
             <tr>
-              <th @click="toggleSort('hostname')" class="sortable-th">
+              <th scope="col" @click="toggleSort('hostname')" class="sortable-th">
                 Target / Hostname 
                 <span class="sort-icon">{{ sortKey === 'hostname' ? (sortAsc ? '▲' : '▼') : '↕' }}</span>
               </th>
-              <th>Device Type</th>
-              <th @click="toggleSort('operational_state')" class="sortable-th">
+              <th scope="col">Device Type</th>
+              <th scope="col" @click="toggleSort('operational_state')" class="sortable-th">
                 Current State
                 <span class="sort-icon">{{ sortKey === 'operational_state' ? (sortAsc ? '▲' : '▼') : '↕' }}</span>
               </th>
-              <th @click="toggleSort('uptime_percentage')" class="sortable-th">
+              <th scope="col" @click="toggleSort('uptime_percentage')" class="sortable-th">
                 Uptime SLA (%)
                 <span class="sort-icon">{{ sortKey === 'uptime_percentage' ? (sortAsc ? '▲' : '▼') : '↕' }}</span>
               </th>
-              <th @click="toggleSort('incident_count')" class="sortable-th">
+              <th scope="col" @click="toggleSort('incident_count')" class="sortable-th">
                 Incidents
                 <span class="sort-icon">{{ sortKey === 'incident_count' ? (sortAsc ? '▲' : '▼') : '↕' }}</span>
               </th>
-              <th @click="toggleSort('uptime_seconds')" class="sortable-th">
+              <th scope="col" @click="toggleSort('uptime_seconds')" class="sortable-th">
                 UP Duration
                 <span class="sort-icon">{{ sortKey === 'uptime_seconds' ? (sortAsc ? '▲' : '▼') : '↕' }}</span>
               </th>
-              <th @click="toggleSort('downtime_seconds')" class="sortable-th">
+              <th scope="col" @click="toggleSort('downtime_seconds')" class="sortable-th">
                 DOWN Duration
                 <span class="sort-icon">{{ sortKey === 'downtime_seconds' ? (sortAsc ? '▲' : '▼') : '↕' }}</span>
               </th>
-              <th class="text-right">Action</th>
+              <th scope="col" class="text-right">Action</th>
             </tr>
           </thead>
           <tbody>
@@ -187,6 +187,7 @@
                     {{ row.hostname }}
                   </router-link>
                   <span class="host-ip tnum">{{ row.ip_address }}</span>
+                  <span v-if="row.place" class="host-place">{{ row.place }}</span>
                 </div>
               </td>
               <td>
@@ -225,7 +226,7 @@
     </div>
 
     <!-- Interactive CSV Export Customizer Modal -->
-    <div v-if="showExportModal" class="modal-backdrop" @click.self="closeExportModal" @keydown="onExportModalKeydown">
+    <div v-if="showExportModal" class="modal-backdrop" @click.self="closeExportModal">
       <div 
         ref="exportModalRef" 
         class="modal-dialog" 
@@ -355,7 +356,7 @@
     </div>
 
     <!-- Interactive PDF Report Generator Modal -->
-    <div v-if="showPdfModal" class="modal-backdrop" @click.self="closePdfModal" @keydown="onPdfModalKeydown">
+    <div v-if="showPdfModal" class="modal-backdrop" @click.self="closePdfModal">
       <div 
         ref="pdfModalRef" 
         class="modal-dialog modal-dialog-lg" 
@@ -535,15 +536,17 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, nextTick } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { DEFAULT_SLA_TARGET, toneVar, uptimeTone } from '../utils/statusTone.js'
 import { useToast } from 'primevue/usetoast'
 import { getFleetSummary, exportBatchTelemetry, generatePdfReport } from '../services/api.js'
+import FilterBar from '../components/ui/FilterBar.vue'
+import { useEndpointFilter, filterParams } from '../composables/useEndpointFilter.js'
+import { useModalDialog } from '../composables/useModalDialog.js'
 import { isOperatorOrAdmin, loadUserFromStorage } from '../services/auth.js'
 
 const toast = useToast()
 const exportModalRef = ref(null)
-let exportOpenerElement = null
 
 const loading = ref(false)
 const exporting = ref(false)
@@ -551,7 +554,12 @@ const error = ref(null)
 
 const endpoints = ref([])
 const reportRows = ref([])
-const searchQuery = ref('')
+
+// The shared filter. The server applies it to the summary, and to the CSV and PDF, which print
+// it; the browser only passes it along. Changing it reloads the summary.
+const filterState = useEndpointFilter()
+const activeFilter = computed(() => (filterState.isActive.value ? filterParams(filterState.filter.value) : null))
+watch(() => JSON.stringify(filterState.filter.value), () => loadAllReports())
 
 const filterRange = ref('24h')
 const customStart = ref(new Date(Date.now() - 24 * 3600 * 1000).toISOString().slice(0, 16))
@@ -570,31 +578,37 @@ function setRange(range) {
 // The page's time filter as an ISO UTC range for the API. Custom start/end come from
 // datetime-local inputs, which are in the browser's local time; toISOString() converts them.
 // The CSV and PDF dialogs repeat this logic with their own range selectors.
-function getQueryRange() {
+function resolveRange(range, customStartStr, customEndStr) {
   const now = new Date()
-  let start = ''
-  let end = now.toISOString()
-
-  if (filterRange.value === '24h') {
-    start = new Date(now.getTime() - 24 * 3600 * 1000).toISOString()
-  } else if (filterRange.value === '7d') {
-    start = new Date(now.getTime() - 7 * 24 * 3600 * 1000).toISOString()
-  } else if (filterRange.value === '30d') {
-    start = new Date(now.getTime() - 30 * 24 * 3600 * 1000).toISOString()
-  } else {
-    start = new Date(customStart.value).toISOString()
-    end = new Date(customEnd.value).toISOString()
+  if (range === '24h') {
+    return { start: new Date(now.getTime() - 24 * 3600 * 1000).toISOString(), end: now.toISOString() }
   }
-  return { start, end }
+  if (range === '7d') {
+    return { start: new Date(now.getTime() - 7 * 24 * 3600 * 1000).toISOString(), end: now.toISOString() }
+  }
+  if (range === '30d') {
+    return { start: new Date(now.getTime() - 30 * 24 * 3600 * 1000).toISOString(), end: now.toISOString() }
+  }
+  const s = new Date(customStartStr)
+  const e = new Date(customEndStr)
+  if (!customStartStr || !customEndStr || Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) {
+    return null
+  }
+  return { start: s.toISOString(), end: e.toISOString() }
 }
 
 async function loadAllReports() {
+  const range = resolveRange(filterRange.value, customStart.value, customEnd.value)
+  if (!range) {
+    error.value = 'Enter valid custom start and end dates.'
+    return
+  }
+  const { start, end } = range
   loading.value = true
   error.value = null
-  const { start, end } = getQueryRange()
 
   try {
-    const res = await getFleetSummary(start, end)
+    const res = await getFleetSummary(start, end, activeFilter.value)
     const summaryData = res.data?.data || {}
     const epList = summaryData.endpoints || []
     endpoints.value = epList
@@ -604,6 +618,7 @@ async function loadAllReports() {
       hostname: ep.hostname,
       ip_address: ep.ip_address,
       device_type: ep.device_type || 'SERVER',
+      place: [ep.site, ep.location].filter(Boolean).join(' · '),
       operational_state: ep.operational_state || 'UP',
       detailed_state: ep.detailed_state || 'UP',
       monitoring_enabled: ep.monitoring_enabled,
@@ -641,15 +656,8 @@ const totalDowntimeSeconds = computed(() => {
   return reportRows.value.reduce((acc, r) => acc + (r.downtime_seconds || 0), 0)
 })
 
-const filteredReportRows = computed(() => {
-  const q = searchQuery.value.trim().toLowerCase()
-  if (!q) return reportRows.value
-  return reportRows.value.filter(r => 
-    r.hostname.toLowerCase().includes(q) ||
-    r.ip_address.toLowerCase().includes(q) ||
-    r.device_type.toLowerCase().includes(q)
-  )
-})
+// Search now lives in the filter bar (server-side, with site, location and tags).
+const filteredReportRows = computed(() => reportRows.value)
 
 const sortedReportRows = computed(() => {
   const rows = [...filteredReportRows.value]
@@ -764,48 +772,17 @@ function toggleSelectAllExport() {
 }
 
 function openExportModal() {
-  exportOpenerElement = document.activeElement
   exportScope.value = 'all'
   exportRange.value = filterRange.value
   exportSelectedIds.value = endpoints.value.map(e => e.id)
   showExportModal.value = true
-  nextTick(() => {
-    if (exportModalRef.value) {
-      const first = exportModalRef.value.querySelector('button, input')
-      first?.focus()
-    }
-  })
 }
 
 function closeExportModal() {
   showExportModal.value = false
-  nextTick(() => {
-    exportOpenerElement?.focus()
-  })
 }
 
-// Keyboard focus stays inside the open dialog: Tab from the last control wraps to the first,
-// Shift+Tab from the first wraps to the last, and Escape closes it (focus returns to the opener).
-function onExportModalKeydown(e) {
-  if (e.key === 'Escape') {
-    closeExportModal()
-    return
-  }
-  if (e.key !== 'Tab' || !exportModalRef.value) return
-  const focusables = exportModalRef.value.querySelectorAll(
-    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-  )
-  if (!focusables.length) return
-  const first = focusables[0]
-  const last = focusables[focusables.length - 1]
-  if (e.shiftKey && document.activeElement === first) {
-    e.preventDefault()
-    last.focus()
-  } else if (!e.shiftKey && document.activeElement === last) {
-    e.preventDefault()
-    first.focus()
-  }
-}
+useModalDialog(showExportModal, closeExportModal)
 
 async function triggerExport() {
   const targetIds = exportScope.value === 'all'
@@ -814,24 +791,21 @@ async function triggerExport() {
 
   if (targetIds.length === 0) return
 
-  exporting.value = true
-  const now = new Date()
-  let start = ''
-  let end = now.toISOString()
-
-  if (exportRange.value === '24h') {
-    start = new Date(now.getTime() - 24 * 3600 * 1000).toISOString()
-  } else if (exportRange.value === '7d') {
-    start = new Date(now.getTime() - 7 * 24 * 3600 * 1000).toISOString()
-  } else if (exportRange.value === '30d') {
-    start = new Date(now.getTime() - 30 * 24 * 3600 * 1000).toISOString()
-  } else {
-    start = new Date(exportCustomStart.value).toISOString()
-    end = new Date(exportCustomEnd.value).toISOString()
+  const range = resolveRange(exportRange.value, exportCustomStart.value, exportCustomEnd.value)
+  if (!range) {
+    toast.add({ severity: 'error', summary: 'Invalid Dates', detail: 'Enter valid custom start and end dates.', life: 4000 })
+    return
   }
+  const { start, end } = range
+
+  exporting.value = true
 
   try {
-    const res = await exportBatchTelemetry(targetIds, start, end, selectedColumns.value)
+    // "All" with a filter: the server picks the endpoints from the filter itself.
+    const useFilterOnly = exportScope.value === 'all' && activeFilter.value
+    const res = await exportBatchTelemetry(
+      useFilterOnly ? [] : targetIds, start, end, selectedColumns.value, activeFilter.value
+    )
     // Save the response as a file: link it from an object URL, click it, then free the URL.
     const blob = new Blob([res.data], { type: 'text/csv' })
     const url = window.URL.createObjectURL(blob)
@@ -867,7 +841,6 @@ async function triggerExport() {
 // -------------------------------------------------------------
 const showPdfModal = ref(false)
 const pdfModalRef = ref(null)
-let pdfOpenerElement = null
 const generatingPdf = ref(false)
 const pdfTemplate = ref('availability') // 'availability', 'bandwidth', 'master'
 const pdfScope = ref('all')
@@ -890,47 +863,17 @@ function toggleSelectAllPdf() {
 }
 
 function openPdfModal() {
-  pdfOpenerElement = document.activeElement
   pdfScope.value = 'all'
   pdfRange.value = filterRange.value
   pdfSelectedIds.value = endpoints.value.map(e => e.id)
   showPdfModal.value = true
-  nextTick(() => {
-    if (pdfModalRef.value) {
-      const first = pdfModalRef.value.querySelector('button, input')
-      first?.focus()
-    }
-  })
 }
 
 function closePdfModal() {
   showPdfModal.value = false
-  nextTick(() => {
-    pdfOpenerElement?.focus()
-  })
 }
 
-// Same focus handling as the CSV dialog (onExportModalKeydown).
-function onPdfModalKeydown(e) {
-  if (e.key === 'Escape') {
-    closePdfModal()
-    return
-  }
-  if (e.key !== 'Tab' || !pdfModalRef.value) return
-  const focusables = pdfModalRef.value.querySelectorAll(
-    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-  )
-  if (!focusables.length) return
-  const first = focusables[0]
-  const last = focusables[focusables.length - 1]
-  if (e.shiftKey && document.activeElement === first) {
-    e.preventDefault()
-    last.focus()
-  } else if (!e.shiftKey && document.activeElement === last) {
-    e.preventDefault()
-    first.focus()
-  }
-}
+useModalDialog(showPdfModal, closePdfModal)
 
 async function triggerPdfExport() {
   const targetIds = pdfScope.value === 'all'
@@ -939,26 +882,22 @@ async function triggerPdfExport() {
 
   if (targetIds.length === 0) return
 
-  generatingPdf.value = true
-  const now = new Date()
-  let start = ''
-  let end = now.toISOString()
-
-  if (pdfRange.value === '24h') {
-    start = new Date(now.getTime() - 24 * 3600 * 1000).toISOString()
-  } else if (pdfRange.value === '7d') {
-    start = new Date(now.getTime() - 7 * 24 * 3600 * 1000).toISOString()
-  } else if (pdfRange.value === '30d') {
-    start = new Date(now.getTime() - 30 * 24 * 3600 * 1000).toISOString()
-  } else {
-    start = new Date(pdfCustomStart.value).toISOString()
-    end = new Date(pdfCustomEnd.value).toISOString()
+  const range = resolveRange(pdfRange.value, pdfCustomStart.value, pdfCustomEnd.value)
+  if (!range) {
+    toast.add({ severity: 'error', summary: 'Invalid Dates', detail: 'Enter valid custom start and end dates.', life: 4000 })
+    return
   }
+  const { start, end } = range
+
+  generatingPdf.value = true
 
   try {
+    // With a filter the PDF prints it; "all" lets the server pick the endpoints from it.
+    const useFilterOnly = pdfScope.value === 'all' && activeFilter.value
     const res = await generatePdfReport({
       template_type: pdfTemplate.value,
-      endpoint_ids: targetIds,
+      endpoint_ids: useFilterOnly ? [] : targetIds,
+      filter: activeFilter.value || undefined,
       start_date: start,
       end_date: end,
       include_rca: pdfIncludeRca.value,
@@ -1217,7 +1156,7 @@ onMounted(() => {
 }
 
 .sort-icon {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   margin-left: 0.25rem;
   opacity: 0.6;
 }
@@ -1244,8 +1183,18 @@ onMounted(() => {
   font-family: var(--font-mono, monospace);
 }
 
+.host-place {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.filter-note {
+  align-self: center;
+  font-size: var(--text-sm);
+}
+
 .device-pill {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   font-weight: 600;
   padding: 0.15rem 0.4rem;
   background: var(--bg-surface-selected);
@@ -1570,7 +1519,7 @@ onMounted(() => {
 }
 
 .locked-badge {
-  font-size: 0.625rem;
+  font-size: 0.75rem;
   font-weight: 700;
   padding: 0.125rem 0.375rem;
   border-radius: 3px;
@@ -1638,7 +1587,7 @@ onMounted(() => {
 }
 
 .template-badge {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -1681,7 +1630,7 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   color: var(--text-muted, #71717a);
   margin-top: 0.25rem;
   padding-top: 0.5rem;

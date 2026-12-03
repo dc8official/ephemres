@@ -43,13 +43,13 @@
       <div class="card-header">
         <div class="flex-1">
           <div class="flex-row-center gap-2">
-            <h2 class="card-title">🌊 Network Flow Telemetry Engine (NetFlow & IPFIX)</h2>
+            <h2 class="card-title">🌊 Network Flow Telemetry Engine (NetFlow, IPFIX & sFlow)</h2>
             <span class="engine-badge" :class="settings.flowIngestionEnabled ? 'badge-faststore' : 'badge-pg'">
               {{ settings.flowIngestionEnabled ? 'FLOW INGESTION ACTIVE' : 'FLOW INGESTION DISABLED' }}
             </span>
           </div>
           <p class="card-desc mt-1">
-            Receives NetFlow v5, NetFlow v9 and IPFIX from your routers, matches them to monitored endpoints and stores per-minute rollups in TimescaleDB.
+            Receives NetFlow v5, NetFlow v9, IPFIX and sFlow v5 from your routers, matches them to monitored endpoints and stores per-minute rollups in TimescaleDB.
           </p>
         </div>
         <div class="master-toggle-wrap">
@@ -60,13 +60,16 @@
         </div>
       </div>
 
+      <!-- Each box is tied to its label (for/id), so screen readers name it and a click on the
+           label focuses it; the NetFlow, IPFIX and sampling boxes had none (GNS3 LNMP II lab). -->
       <div v-if="settings.flowIngestionEnabled" class="flow-config-fields mt-3">
         <div class="setting-row">
           <div>
-            <label class="setting-label">NetFlow Listen Port (v5 / v9)</label>
+            <label class="setting-label" for="flow-netflow-port">NetFlow Listen Port (v5 / v9)</label>
             <p class="setting-hint">UDP port for Cisco, Fortinet, Mikrotik NetFlow streams.</p>
           </div>
-          <input 
+          <input
+            id="flow-netflow-port" 
             type="number" 
             v-model.number="settings.flowNetflowPort" 
             class="setting-input font-mono tnum" 
@@ -78,10 +81,11 @@
 
         <div class="setting-row">
           <div>
-            <label class="setting-label">IPFIX Listen Port (v10)</label>
+            <label class="setting-label" for="flow-ipfix-port">IPFIX Listen Port (v10)</label>
             <p class="setting-hint">UDP port for standard RFC 7011 IPFIX / Juniper J-Flow.</p>
           </div>
-          <input 
+          <input
+            id="flow-ipfix-port" 
             type="number" 
             v-model.number="settings.flowIpfixPort" 
             class="setting-input font-mono tnum" 
@@ -93,10 +97,27 @@
 
         <div class="setting-row">
           <div>
-            <label class="setting-label">Sampling Multiplier Override</label>
-            <p class="setting-hint">Hardware sampling scale factor (1 = 1:1 unsampled, e.g. 1000 for 1:1000 sampling).</p>
+            <label class="setting-label" for="flow-sflow-port">sFlow Listen Port (v5)</label>
+            <p class="setting-hint">UDP port for sFlow v5. Each sample is scaled by its own sampling rate, so its traffic figures are estimates.</p>
           </div>
-          <input 
+          <input
+            id="flow-sflow-port"
+            type="number"
+            v-model.number="settings.flowSflowPort"
+            class="setting-input font-mono tnum"
+            min="1024"
+            max="65535"
+            @input="emitChange"
+          />
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <label class="setting-label" for="flow-sampling-multiplier">Sampling Multiplier Override</label>
+            <p class="setting-hint">Hardware sampling scale factor (1 = 1:1 unsampled, e.g. 1000 for 1:1000 sampling). Not applied to sFlow or to NetFlow v5 that reports its own rate.</p>
+          </div>
+          <input
+            id="flow-sampling-multiplier" 
             type="number" 
             v-model.number="settings.flowSamplingMultiplier" 
             class="setting-input font-mono tnum" 
@@ -120,9 +141,9 @@
 
     <!-- Flow Preflight Modal -->
     <div v-if="showPreflightModal" class="modal-overlay" @click.self="showPreflightModal = false">
-      <div class="modal-card">
+      <div role="dialog" aria-modal="true" aria-labelledby="flow-modal-1-title" class="modal-card">
         <div class="modal-header">
-          <h3>⚡ Flow Ingestion Diagnostic Preflight</h3>
+          <h3 id="flow-modal-1-title">⚡ Flow Ingestion Diagnostic Preflight</h3>
           <button class="btn-close" @click="showPreflightModal = false">✕</button>
         </div>
         <div class="modal-form">
@@ -190,6 +211,7 @@
 
 <script setup>
 import { ref } from 'vue'
+import { useModalDialog } from '../../composables/useModalDialog.js'
 import { useToast } from 'primevue/usetoast'
 import { testFlowPreflight } from '../../services/api.js'
 
@@ -209,6 +231,7 @@ const emit = defineEmits(['change'])
 const toast = useToast()
 
 const showPreflightModal = ref(false)
+useModalDialog(showPreflightModal, () => { showPreflightModal.value = false })
 const preflightChecking = ref(false)
 const preflightResult = ref(null)
 
@@ -336,7 +359,7 @@ function confirmFlowActivation() {
 }
 
 .engine-badge {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.05em;
   padding: 2px 8px;
@@ -394,7 +417,6 @@ function confirmFlowActivation() {
 
 .setting-input:focus {
   border-color: #0ea5e9;
-  outline: none;
 }
 
 .driver-toggle {

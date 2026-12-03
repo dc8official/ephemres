@@ -306,10 +306,12 @@ INHERITS (public.flow_interface_minute_rollups);
 
 COPY public.roles (id, role_name, description, created_at) FROM stdin;
 a0000000-0000-0000-0000-000000000001	ADMIN	System Administrator	2026-01-01 00:00:00+00
+a0000000-0000-0000-0000-000000000002	VIEWER	Read-only	2026-01-01 00:00:00+00
 \\.
 
 COPY public.users (id, username, password_hash, role_id, is_active, must_change_password, last_login, created_at, updated_at) FROM stdin;
 b0000000-0000-0000-0000-000000000001	admin	$argon2id$v=19$m=65536,t=3,p=4$v33hash	a0000000-0000-0000-0000-000000000001	t	f	\\N	2026-01-01 00:00:00+00	2026-01-01 00:00:00+00
+b0000000-0000-0000-0000-000000000002	noc-screen	$scrypt$n=16384,r=8,p=1$c2FsdA$aGFzaA	a0000000-0000-0000-0000-000000000002	t	f	\\N	2026-01-01 00:00:00+00	2026-01-01 00:00:00+00
 \\.
 
 -- Child endpoint appears BEFORE parent endpoint to verify two-pass manual_parent_id FK safety
@@ -376,6 +378,15 @@ COPY _timescaledb_internal._hyper_3_1_chunk (bucket, exporter_id, interface_idx,
     assert if_row["interface_idx"] == 1
     assert if_row["in_bytes"] == 524288
     assert if_row["out_bytes"] == 1048576
+
+    # 4. A backup from before v3.3.6 has no per-account session columns: each restored account
+    #    gets its role's default idle timeout and the configured session limit (migration 0022).
+    from app.services import session_policy
+
+    by_name = {u["username"]: u for u in mock_conn.tables["users"]}
+    assert by_name["admin"]["session_idle_minutes"] == 30
+    assert by_name["noc-screen"]["session_idle_minutes"] == 120
+    assert by_name["noc-screen"]["max_sessions"] == session_policy.default_max_sessions()
 
 
 # ---------------------------------------------------------------------------
@@ -852,3 +863,56 @@ async def test_compressed_chunks_are_skipped_when_target_cannot_decode(tmp_path:
     assert summary["telemetry_rows_restored"] == 1
     assert summary["compressed_rows_skipped"] == 2
     assert mock_conn.decode_calls == []
+
+
+def test_prepare_column_val_coerces_timestamptz_arrays():
+    from datetime import datetime, timezone
+    from app.core.restore import _prepare_column_val
+
+    assert _prepare_column_val("{}", "_timestamptz") == []
+    parsed = _prepare_column_val('{"2026-11-12 10:00:00+00","2026-11-12 10:05:00+00"}', "_timestamptz")
+    assert parsed == [
+        datetime(2026, 11, 12, 10, 0, tzinfo=timezone.utc),
+        datetime(2026, 11, 12, 10, 5, tzinfo=timezone.utc),
+    ]
+    assert all(isinstance(item, datetime) for item in parsed)
+
+
+@pytest.mark.anyio
+async def test_restore_skips_transient_baseline_route_hold_down_columns(tmp_path: Path):
+    dump = """
+COPY public.roles (id, role_name, description, created_at) FROM stdin;
+a0000000-0000-0000-0000-000000000001	ADMIN	System Administrator	2026-01-01 00:00:00+00
+\\.
+
+COPY public.users (id, username, password_hash, role_id, is_active, must_change_password, created_at) FROM stdin;
+u0000000-0000-0000-0000-000000000001	admin	$scrypt$ln=17,r=8,p=1$aaaaaaaaaaaaaaaaaaaaaa$bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb	a0000000-0000-0000-0000-000000000001	t	f	2026-01-01 00:00:00+00
+\\.
+
+COPY public.endpoints (id, ip_address, hostname, device_type, endpoint_status, created_at, updated_at) FROM stdin;
+e0000000-0000-0000-0000-000000000010	10.0.0.10	gw1	ROUTER	ACTIVE	2026-01-01 00:00:00+00	2026-01-01 00:00:00+00
+\\.
+
+COPY public.endpoint_baseline_routes (endpoint_id, updated_at, total_hops, hops, current_since, normal_hops, normal_since, normal_pinned, pending_hops, pending_at, recent_changes, flapping_since, last_logged_at) FROM stdin;
+e0000000-0000-0000-0000-000000000010	2026-11-12 10:00:00+00	1	[{"hop_number": 1, "ip_address": "10.0.0.10"}]	2026-11-12 10:00:00+00	[{"hop_number": 1, "ip_address": "10.0.0.10"}]	2026-11-12 10:00:00+00	f	\\N	\\N	{"2026-11-12 10:00:00+00"}	\\N	2026-11-12 10:00:00+00
+\\.
+"""
+    dump_file = tmp_path / "v336_routes.sql"
+    _write_dump(dump_file, dump)
+    schema = {
+        "roles": {"id": "uuid", "role_name": "varchar", "description": "text", "created_at": "timestamptz"},
+        "users": {"id": "uuid", "username": "varchar", "password_hash": "varchar", "role_id": "uuid", "is_active": "bool", "must_change_password": "bool", "created_at": "timestamptz"},
+        "endpoints": {"id": "uuid", "ip_address": "inet", "hostname": "varchar", "device_type": "varchar", "endpoint_status": "varchar", "created_at": "timestamptz", "updated_at": "timestamptz"},
+        "endpoint_baseline_routes": {
+            "endpoint_id": "uuid", "updated_at": "timestamptz", "total_hops": "int4", "hops": "jsonb",
+            "current_since": "timestamptz", "normal_hops": "jsonb", "normal_since": "timestamptz",
+            "normal_pinned": "bool", "pending_hops": "jsonb", "pending_at": "timestamptz",
+            "recent_changes": "_timestamptz", "flapping_since": "timestamptz", "last_logged_at": "timestamptz",
+        },
+    }
+    mock_conn = MockDbConnection(schema)
+    summary = await reconcile_and_restore_database(conn=mock_conn, backup_path=dump_file)
+    assert "endpoint_baseline_routes" in summary["tables_restored"]
+    row = mock_conn.tables["endpoint_baseline_routes"][0]
+    for transient in ("pending_hops", "pending_at", "recent_changes", "flapping_since", "last_logged_at"):
+        assert transient not in row

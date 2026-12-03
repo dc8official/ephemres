@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 import asyncpg
 
 from app.core.asgi import EphemresApp, FastAPI, Request, status
-from app.core.asgi import CORSMiddleware
+from app.core.asgi import CORSMiddleware, SameOriginWritesMiddleware
 from app.core.asgi import JSONResponse
 from app.core.orm import DatabaseUnavailableError, PoolTimeoutError
 from app.core.orm import text
@@ -25,6 +25,7 @@ from app.routers import (
     events,
     reports,
     settings as settings_router,
+    snmp,
     topology,
     users,
 )
@@ -43,6 +44,7 @@ from app.core.watchdog import start_loop_stall_guard, start_systemd_watchdog
 from app.services.telemetry_relay import CHANNELS as RELAY_CHANNELS, telemetry_relay
 from app.services.scheduler_leader import scheduler_leader
 from app.services.topology import start_topology_flow_refresh_task, topology_manager
+from app.version import VERSION
 
 # Initialize dual console and rotating file logging
 logger = setup_logging(
@@ -108,7 +110,7 @@ async def lifespan(app: FastAPI):
     watchdog_task = await start_systemd_watchdog(interval_seconds=10)
     stall_guard_task = start_loop_stall_guard()
     logger.info(
-        "Ephemres v3.3.5 started successfully with Enterprise Alerting, Dual-Storage, Flow Telemetry, Interface Metrics, Cluster Settings Sync & Zero-Trust SSRF Protection."
+        f"Ephemres v{VERSION} started successfully with Enterprise Alerting, Dual-Storage, Flow Telemetry, Interface Metrics, Cluster Settings Sync & Zero-Trust SSRF Protection."
     )
     yield
     if stall_guard_task is not None:
@@ -124,7 +126,7 @@ async def lifespan(app: FastAPI):
     midnight_task.cancel()
     cleanup_task.cancel()
     await scheduler_leader.stop()
-    logger.info("Ephemres v3.3.5 platform shutting down cleanly.")
+    logger.info("Ephemres v%s platform shutting down cleanly.", VERSION)
 
 
 # The OpenAPI document lists every route and the exact version, and is served without signing
@@ -137,7 +139,7 @@ _SERVE_OPENAPI = settings.environment.lower() in ("development", "test")
 app = EphemresApp(
     title="Ephemres - Network Monitoring Platform",
     description="Ephemres High-Performance Network Monitoring and Observability Platform API",
-    version="3.3.5",
+    version=VERSION,
     docs_url=None,
     redoc_url=None,
     openapi_url="/api/openapi.json" if _SERVE_OPENAPI else None,
@@ -230,6 +232,10 @@ if "*" in settings.api.allowed_origins:
         "CORS configuration error: allowed_origins cannot contain '*' when allow_credentials=True."
     )
 
+# Added before CORS so CORS wraps it: a refusal to a named front end still carries the CORS
+# headers, and that page can read why (review M1).
+app.add_middleware(SameOriginWritesMiddleware, allow_origins=settings.api.allowed_origins)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.api.allowed_origins,
@@ -245,6 +251,7 @@ app.include_router(endpoints.router, prefix="/api/v1")
 app.include_router(events.router, prefix="/api/v1")
 app.include_router(reports.router, prefix="/api/v1")
 app.include_router(settings_router.router, prefix="/api/v1")
+app.include_router(snmp.router, prefix="/api/v1")
 app.include_router(topology.router, prefix="/api/v1")
 app.include_router(users.router, prefix="/api/v1")
 app.include_router(telemetry_router)
@@ -284,19 +291,19 @@ async def query_timeout_handler(request: Request, exc: Exception) -> JSONRespons
 @app.get("/api/v1/version", tags=["system"])
 async def get_version():
     return APIResponse.success(
-        data={"version": "3.3.5", "platform": "Ephemres v3.3.5"}
+        data={"version": VERSION, "platform": f"Ephemres v{VERSION}"}
     )
 
 
 @app.get("/api/v1/health", tags=["system"])
 async def health_check():
-    return APIResponse.success(data={"status": "ok", "version": "3.3.5"})
+    return APIResponse.success(data={"status": "ok", "version": VERSION})
 
 
 @app.get("/health/liveness", tags=["system"])
 @app.get("/api/v1/health/liveness", tags=["system"])
 async def health_liveness():
-    return {"status": "ok", "process": "healthy", "version": "3.3.5"}
+    return {"status": "ok", "process": "healthy", "version": VERSION}
 
 
 @app.get("/health/readiness", tags=["system"])
@@ -355,6 +362,6 @@ async def health_readiness():
                 "enabled": faststore_in_use,
                 "error": redis_err,
             },
-            "version": "3.3.5",
+            "version": VERSION,
         },
     )

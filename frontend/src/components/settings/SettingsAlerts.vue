@@ -24,6 +24,45 @@
       </div>
     </div>
 
+    <!-- Traffic alerts on WAN links (v3.3.6 build plan 7.4). Plain settings: they wait for the
+         page's shared Save bar. Each link can override the default or opt out in its interface
+         editor (Traffic → Interfaces). Channels receive them only where ticked below. -->
+    <div v-if="settings" class="settings-card mb-4">
+      <div class="card-header">
+        <div class="flex-1">
+          <h2 class="card-title">📈 Traffic alerts on WAN links</h2>
+          <p class="card-desc mt-1">
+            Alerts when a WAN link's inbound or outbound traffic stays above the threshold, again
+            when it is back to normal (10 points under for 5 minutes), and when a link sends no
+            flow data for 15 minutes. Only WAN links with a speed set are watched. Channels get
+            these only when you tick the traffic severities on them.
+          </p>
+        </div>
+        <div class="master-toggle-wrap">
+          <label class="switch" title="Traffic alerts on WAN links">
+            <input
+              type="checkbox"
+              v-model="settings.trafficAlertsEnabled"
+              aria-label="Traffic alerts on WAN links"
+              @change="emit('change')"
+            />
+            <span class="slider round"></span>
+          </label>
+        </div>
+      </div>
+      <div class="traffic-rule" :class="{ muted: !settings.trafficAlertsEnabled }">
+        <span>Default rule: above</span>
+        <select v-model.number="settings.trafficAlertThresholdPct" class="inline-select" aria-label="Threshold" @change="emit('change')">
+          <option v-for="n in [70, 75, 80, 85, 90, 95]" :key="n" :value="n">{{ n }}%</option>
+        </select>
+        <span>for</span>
+        <select v-model.number="settings.trafficAlertMinutes" class="inline-select" aria-label="Minutes" @change="emit('change')">
+          <option v-for="n in [5, 10, 15, 30, 60]" :key="n" :value="n">{{ n }} minutes</option>
+        </select>
+        <span>, inbound or outbound.</span>
+      </div>
+    </div>
+
     <!-- Configured Alert Channels Table -->
     <div class="settings-card full-width mb-4">
       <div class="card-header">
@@ -40,12 +79,12 @@
         <table class="data-table" aria-label="Alert Channels Table">
           <thead>
             <tr>
-              <th>Channel Name</th>
-              <th>Provider</th>
-              <th>Endpoint Scope</th>
-              <th>Severities</th>
-              <th>Status</th>
-              <th class="text-right">Actions</th>
+              <th scope="col">Channel Name</th>
+              <th scope="col">Provider</th>
+              <th scope="col">Endpoint Scope</th>
+              <th scope="col">Severities</th>
+              <th scope="col">Status</th>
+              <th scope="col" class="text-right">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -81,9 +120,9 @@
                     v-for="s in (ch.severity_filters || ['DOWN', 'RECOVERED'])" 
                     :key="s" 
                     class="severity-tag"
-                    :class="s.toLowerCase()"
+                    :class="severityTone(s)"
                   >
-                    {{ s }}
+                    {{ severityLabel(s) }}
                   </span>
                 </div>
               </td>
@@ -103,11 +142,14 @@
                     <i class="pi" :class="testingChannelId === ch.id ? 'pi-spin pi-spinner' : 'pi-send'"></i>
                     {{ testingChannelId === ch.id ? 'Testing...' : 'Test' }}
                   </button>
-                  <button class="btn-action" @click="openEditChannelModal(ch)" title="Edit Channel">
-                    ✏️ Edit
+                  <button class="btn-action" @click="openEditChannelModal(ch)" :aria-label="`Edit channel ${ch.name}`">
+                    <i class="pi pi-pencil" aria-hidden="true"></i>
+                    Edit
                   </button>
-                  <button class="btn-action text-down" @click="confirmDeleteChannel(ch)" title="Delete Channel">
-                    ✕
+                  <!-- Spelled out and set apart from Edit: a bare "✕" beside it was easy to hit by mistake. -->
+                  <button class="btn-action btn-action-delete text-down" @click="confirmDeleteChannel(ch)" :aria-label="`Delete channel ${ch.name}`">
+                    <i class="pi pi-trash" aria-hidden="true"></i>
+                    Delete
                   </button>
                 </div>
               </td>
@@ -133,12 +175,12 @@
         <table class="data-table" aria-label="Alert Delivery Audit Log Table">
           <thead>
             <tr>
-              <th>Delivered At (UTC)</th>
-              <th>Channel</th>
-              <th>Target Endpoint</th>
-              <th>Event Type</th>
-              <th>Delivery Status</th>
-              <th>Response / Error Details</th>
+              <th scope="col">Delivered At (UTC)</th>
+              <th scope="col">Channel</th>
+              <th scope="col">Target Endpoint</th>
+              <th scope="col">Event Type</th>
+              <th scope="col">Delivery Status</th>
+              <th scope="col">Response / Error Details</th>
             </tr>
           </thead>
           <tbody>
@@ -174,7 +216,6 @@
       class="modal-overlay" 
       v-if="showChannelModal" 
       @click.self="closeChannelModal"
-      @keydown="onChannelModalKeydown"
     >
       <div 
         ref="channelModalRef"
@@ -216,10 +257,12 @@
             </div>
           </div>
 
+          <!-- Each label names its box (for/id) for screen readers and label clicks (GNS3 LNMP II lab
+               found unnamed boxes on the settings pages, 2026-11-17). -->
           <!-- Channel Name -->
           <div class="form-group">
-            <label class="setting-label">Channel Display Name *</label>
-            <input 
+            <label class="setting-label" for="alert-channel-display-name">Channel Display Name *</label>
+            <input id="alert-channel-display-name" 
               v-model="channelForm.name" 
               type="text" 
               placeholder="e.g. NOC Critical Alerts / Team Chat" 
@@ -230,11 +273,12 @@
 
           <!-- Provider Specific Inputs -->
           <div v-if="channelForm.channel_type !== 'EMAIL_SMTP'" class="form-group">
-            <label class="setting-label">
+            <label class="setting-label" for="alert-webhook-url">
               Webhook Destination URL *
               <span class="label-hint">(Must be a valid HTTP/HTTPS endpoint. Private and loopback IPs are blocked by SSRF defense)</span>
             </label>
-            <input 
+            <input
+              id="alert-webhook-url" 
               v-model="channelForm.config.webhook_url" 
               type="url" 
               :placeholder="getWebhookPlaceholder(channelForm.channel_type)" 
@@ -245,8 +289,8 @@
 
           <!-- Generic Webhook Headers -->
           <div v-if="channelForm.channel_type === 'GENERIC_WEBHOOK'" class="form-group">
-            <label class="setting-label">Custom HTTP Headers (Optional JSON object)</label>
-            <textarea 
+            <label class="setting-label" for="alert-custom-http-headers-optional">Custom HTTP Headers (Optional JSON object)</label>
+            <textarea id="alert-custom-http-headers-optional" 
               v-model="channelForm.headersRaw" 
               placeholder='{ "Authorization": "Bearer YOUR_TOKEN" }'
               rows="2"
@@ -258,34 +302,34 @@
           <div v-if="channelForm.channel_type === 'EMAIL_SMTP'" class="smtp-config-box">
             <div class="form-row-2">
               <div class="form-group">
-                <label class="setting-label">SMTP Host *</label>
-                <input v-model="channelForm.config.smtp_host" type="text" placeholder="smtp.office365.com" required class="form-input font-mono" />
+                <label class="setting-label" for="alert-smtp-host">SMTP Host *</label>
+                <input id="alert-smtp-host" v-model="channelForm.config.smtp_host" type="text" placeholder="smtp.office365.com" required class="form-input font-mono" />
               </div>
               <div class="form-group">
-                <label class="setting-label">SMTP Port *</label>
-                <input v-model.number="channelForm.config.smtp_port" type="number" placeholder="587" required class="form-input font-mono" />
-              </div>
-            </div>
-
-            <div class="form-row-2">
-              <div class="form-group">
-                <label class="setting-label">SMTP Username</label>
-                <input v-model="channelForm.config.username" type="text" placeholder="alerts@corp.net" class="form-input" />
-              </div>
-              <div class="form-group">
-                <label class="setting-label">SMTP Password</label>
-                <input v-model="channelForm.config.password" type="password" placeholder="••••••••••••" class="form-input" />
+                <label class="setting-label" for="alert-smtp-port">SMTP Port *</label>
+                <input id="alert-smtp-port" v-model.number="channelForm.config.smtp_port" type="number" placeholder="587" required class="form-input font-mono" />
               </div>
             </div>
 
             <div class="form-row-2">
               <div class="form-group">
-                <label class="setting-label">From Address *</label>
-                <input v-model="channelForm.config.from_email" type="email" placeholder="ephemres-alerts@corp.net" required class="form-input" />
+                <label class="setting-label" for="alert-smtp-username">SMTP Username</label>
+                <input id="alert-smtp-username" v-model="channelForm.config.username" type="text" placeholder="alerts@corp.net" class="form-input" />
               </div>
               <div class="form-group">
-                <label class="setting-label">Recipient Email(s) * (comma-separated)</label>
-                <input v-model="channelForm.toEmailsRaw" type="text" placeholder="ops@corp.net, noc-oncall@corp.net" required class="form-input font-mono" />
+                <label class="setting-label" for="alert-smtp-password">SMTP Password</label>
+                <input id="alert-smtp-password" v-model="channelForm.config.password" type="password" placeholder="••••••••••••" class="form-input" />
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="form-group">
+                <label class="setting-label" for="alert-from-address">From Address *</label>
+                <input id="alert-from-address" v-model="channelForm.config.from_email" type="email" placeholder="ephemres-alerts@corp.net" required class="form-input" />
+              </div>
+              <div class="form-group">
+                <label class="setting-label" for="alert-recipient-emails">Recipient Email(s) * (comma-separated)</label>
+                <input id="alert-recipient-emails" v-model="channelForm.toEmailsRaw" type="text" placeholder="ops@corp.net, noc-oncall@corp.net" required class="form-input font-mono" />
               </div>
             </div>
           </div>
@@ -331,11 +375,12 @@
 
           <!-- Subnet Filters -->
           <div class="form-group">
-            <label class="setting-label">
+            <label class="setting-label" for="alert-subnet-filters">
               Subnet Filters (Optional)
               <span class="label-hint">(Comma-separated CIDR notation, e.g. 10.0.0.0/16, 192.168.1.0/24)</span>
             </label>
-            <input 
+            <input
+              id="alert-subnet-filters" 
               v-model="channelForm.subnetFiltersRaw" 
               type="text" 
               placeholder="e.g. 10.0.0.0/16, 192.168.1.0/24" 
@@ -358,6 +403,22 @@
               <label class="checkbox-label">
                 <input type="checkbox" value="UNSTABLE" v-model="channelForm.severity_filters" />
                 <span class="severity-tag unstable">UNSTABLE / FLAPPING</span>
+              </label>
+            </div>
+            <!-- Traffic alerts (v3.3.6): never sent to a channel unless ticked here. -->
+            <label class="setting-label traffic-sev-label">Traffic on WAN links</label>
+            <div class="severity-checkbox-group">
+              <label v-for="t in TRAFFIC_SEVERITIES" :key="t.value" class="checkbox-label">
+                <input type="checkbox" :value="t.value" v-model="channelForm.severity_filters" />
+                <span class="severity-tag" :class="t.tone">{{ t.label }}</span>
+              </label>
+            </div>
+            <!-- WAN link state from SNMP (v3.3.6): never sent unless ticked here. -->
+            <label class="setting-label traffic-sev-label">WAN links (SNMP)</label>
+            <div class="severity-checkbox-group">
+              <label v-for="t in LINK_SEVERITIES" :key="t.value" class="checkbox-label">
+                <input type="checkbox" :value="t.value" v-model="channelForm.severity_filters" />
+                <span class="severity-tag" :class="t.tone">{{ t.label }}</span>
               </label>
             </div>
           </div>
@@ -404,9 +465,10 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, nextTick } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { useToast } from 'primevue/usetoast'
 import { useConfirm } from 'primevue/useconfirm'
+import { useModalDialog } from '../../composables/useModalDialog.js'
 import {
   getAlertChannels,
   createAlertChannel,
@@ -422,7 +484,34 @@ const props = defineProps({
     type: Boolean,
     default: true,
   },
+  // The page's shared settings (traffic alert switch and default rule).
+  settings: {
+    type: Object,
+    default: null,
+  },
 })
+
+const TRAFFIC_SEVERITIES = [
+  { value: 'TRAFFIC_HIGH', label: 'Traffic high', tone: 'unstable' },
+  { value: 'TRAFFIC_NORMAL', label: 'Back to normal', tone: 'recovered' },
+  { value: 'TRAFFIC_SILENT', label: 'Link silent', tone: 'down' },
+  { value: 'TRAFFIC_RESUMED', label: 'Traffic again', tone: 'recovered' },
+]
+
+// A WAN link going down or coming back, read by ephemres-snmpd (v3.3.6 SNMP poller).
+const LINK_SEVERITIES = [
+  { value: 'LINK_DOWN', label: 'Link down', tone: 'down' },
+  { value: 'LINK_UP', label: 'Link up', tone: 'recovered' },
+]
+const OPT_IN_SEVERITIES = [...TRAFFIC_SEVERITIES, ...LINK_SEVERITIES]
+
+function severityLabel(s) {
+  return OPT_IN_SEVERITIES.find((t) => t.value === s)?.label || s
+}
+
+function severityTone(s) {
+  return OPT_IN_SEVERITIES.find((t) => t.value === s)?.tone || String(s).toLowerCase()
+}
 
 const emit = defineEmits(['update:alertingEnabled', 'change'])
 
@@ -450,7 +539,6 @@ const channelScope = ref('all')
 const endpointSearchFilter = ref('')
 
 const channelModalRef = ref(null)
-let channelOpenerElement = null
 
 // ids are the backend's channel_type values (schemas/alerts.ChannelType); any other value is
 // rejected with a 422.
@@ -551,7 +639,6 @@ function selectProvider(providerId) {
 }
 
 function openAddChannelModal() {
-  channelOpenerElement = document.activeElement
   editingChannelId.value = null
   selectedProvider.value = 'TEAMS'
   channelForm.name = ''
@@ -573,15 +660,11 @@ function openAddChannelModal() {
   channelScope.value = 'all'
   modalTestResult.value = null
   showChannelModal.value = true
-  nextTick(() => {
-    channelModalRef.value?.querySelector('button, input, [tabindex="0"]')?.focus()
-  })
 }
 
 // The channel's secrets arrive masked (•). Saving without retyping them sends the masks back,
 // which the server reads as "keep the stored value" (routers/alerts._merge_channel_config).
 function openEditChannelModal(ch) {
-  channelOpenerElement = document.activeElement
   editingChannelId.value = ch.id
   selectedProvider.value = ch.channel_type
   channelForm.name = ch.name
@@ -607,23 +690,13 @@ function openEditChannelModal(ch) {
 
   modalTestResult.value = null
   showChannelModal.value = true
-  nextTick(() => {
-    channelModalRef.value?.querySelector('button, input, [tabindex="0"]')?.focus()
-  })
 }
 
 function closeChannelModal() {
   showChannelModal.value = false
-  nextTick(() => {
-    channelOpenerElement?.focus()
-  })
 }
 
-function onChannelModalKeydown(e) {
-  if (e.key === 'Escape') {
-    closeChannelModal()
-  }
-}
+useModalDialog(showChannelModal, closeChannelModal)
 
 async function fetchChannels() {
   channelsLoading.value = true
@@ -880,7 +953,7 @@ onMounted(() => {
 }
 
 .engine-badge {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.05em;
   padding: 2px 8px;
@@ -964,6 +1037,10 @@ input:checked + .slider:before {
   gap: 4px;
 }
 
+.btn-action-delete {
+  margin-left: 0.75rem;
+}
+
 .btn-action:hover {
   background: var(--bg-surface-hover);
   color: var(--text-primary);
@@ -995,7 +1072,7 @@ input:checked + .slider:before {
 }
 
 .provider-pill {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   padding: 2px 8px;
   border-radius: 4px;
@@ -1005,7 +1082,7 @@ input:checked + .slider:before {
 }
 
 .badge-scope {
-  font-size: 11px;
+  font-size: 12px;
   padding: 2px 6px;
   border-radius: 4px;
   background: rgba(255, 255, 255, 0.08);
@@ -1024,7 +1101,7 @@ input:checked + .slider:before {
 }
 
 .severity-tag {
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 700;
   padding: 2px 6px;
   border-radius: 3px;
@@ -1046,8 +1123,35 @@ input:checked + .slider:before {
   color: #f59e0b;
 }
 
+.traffic-sev-label {
+  margin-top: 12px;
+}
+
+.traffic-rule {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.traffic-rule.muted {
+  opacity: 0.55;
+}
+
+.inline-select {
+  background: var(--bg-surface-selected);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
 .status-pill {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   padding: 2px 6px;
   border-radius: 4px;
@@ -1151,7 +1255,7 @@ input:checked + .slider:before {
 .label-hint {
   font-weight: 400;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .form-input {
@@ -1166,7 +1270,6 @@ input:checked + .slider:before {
 
 .form-input:focus {
   border-color: #0ea5e9;
-  outline: none;
 }
 
 .provider-selector-grid {
@@ -1198,14 +1301,14 @@ input:checked + .slider:before {
 }
 
 .provider-name {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text-primary);
   text-align: center;
 }
 
 .provider-badge {
-  font-size: 9px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
@@ -1288,7 +1391,7 @@ input:checked + .slider:before {
 }
 
 .device-pill {
-  font-size: 10px;
+  font-size: 12px;
   padding: 1px 6px;
   border-radius: 3px;
   background: rgba(255, 255, 255, 0.08);

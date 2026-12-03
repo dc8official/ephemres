@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Ephemres Network Monitoring Platform v3.3.5 - Decommission / Uninstall Utility
+# Ephemres Network Monitoring Platform - Decommission / Uninstall Utility
 # ==============================================================================
 
 set -euo pipefail
@@ -23,7 +23,7 @@ if [[ ${EUID} -ne 0 ]]; then
 fi
 
 echo -e "${RED}========================================================================${NC}"
-echo -e "${RED}  Ephemres Network Monitoring Platform v3.3.5 - Decommission / Uninstall ${NC}"
+echo -e "${RED}  Ephemres Network Monitoring Platform - Decommission / Uninstall ${NC}"
 echo -e "${RED}========================================================================${NC}"
 echo -e "${YELLOW}WARNING: This utility will stop and remove all Ephemres system services,${NC}"
 echo -e "${YELLOW}disable background monitoring daemons, and remove web server routes.${NC}"
@@ -124,10 +124,10 @@ fi
 
 # 2. Stop and Disable Systemd Services
 echo -e "\n${BLUE}--- Step 2/4: Stopping & Removing Systemd Services ---${NC}"
-systemctl stop ephemres-api ephemres-engine ephemres-flowd netmon-api netmon-engine netmon-flowd 2>/dev/null || true
-systemctl disable ephemres-api ephemres-engine ephemres-flowd netmon-api netmon-engine netmon-flowd 2>/dev/null || true
+systemctl stop ephemres-api ephemres-engine ephemres-flowd ephemres-snmpd netmon-api netmon-engine netmon-flowd 2>/dev/null || true
+systemctl disable ephemres-api ephemres-engine ephemres-flowd ephemres-snmpd netmon-api netmon-engine netmon-flowd 2>/dev/null || true
 
-rm -f /etc/systemd/system/ephemres-api.service /etc/systemd/system/ephemres-engine.service /etc/systemd/system/ephemres-flowd.service
+rm -f /etc/systemd/system/ephemres-api.service /etc/systemd/system/ephemres-engine.service /etc/systemd/system/ephemres-flowd.service /etc/systemd/system/ephemres-snmpd.service
 rm -f /etc/systemd/system/netmon-api.service /etc/systemd/system/netmon-engine.service /etc/systemd/system/netmon-flowd.service
 rm -f /etc/sudoers.d/ephemres /etc/sudoers.d/netmon
 rm -f /etc/sysctl.d/90-ephemres.conf
@@ -178,7 +178,7 @@ else
 fi
 
 echo -e "\n${GREEN}========================================================================${NC}"
-echo -e "${GREEN}   [UNINSTALL COMPLETE] Ephemres v3.3.5 platform decommissioned.          ${NC}"
+echo -e "${GREEN}   [UNINSTALL COMPLETE] Ephemres platform decommissioned.          ${NC}"
 if [[ "${BACKUP_OK}" == true ]]; then
     echo -e "${GREEN}   Safety Database Backup Retained At: ${FINAL_BACKUP}${NC}"
     if [[ -f "${FINAL_BACKUP}.key" ]]; then

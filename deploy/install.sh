@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ============================================================
-# Ephemres Network Monitoring Platform v3.3.5 - Production Installer
+# Ephemres Network Monitoring Platform - Production Installer
 # Supports: Debian 12+, Ubuntu 22.04+
 # Usage: sudo bash deploy/install.sh [--dry-run]
 # ============================================================
@@ -20,6 +20,8 @@ DOMAIN_NAME=""
 # Self-locate project root from script location
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+# The release being installed, from backend/app/version.py (v3.3.6 and later).
+RELEASE_VERSION="$(sed -n 's/^VERSION = "\([0-9.]*\)".*/\1/p' "$PROJECT_ROOT/backend/app/version.py" 2>/dev/null | head -n1)"
 
 # Installation target directory
 INSTALL_DIR="/opt/ephemres"
@@ -497,7 +499,7 @@ fi
 # ============================================================
 print_header "Step 15: Installing systemd services"
 
-for service in ephemres-engine ephemres-api ephemres-flowd; do
+for service in ephemres-engine ephemres-api ephemres-flowd ephemres-snmpd; do
     src="$INSTALL_DIR/deploy/${service}.service"
     dst="/etc/systemd/system/${service}.service"
     if [ ! -f "$dst" ] || ! diff -q "$src" "$dst" > /dev/null 2>&1; then
@@ -510,6 +512,8 @@ done
 run "Reloading systemd daemon" systemctl daemon-reload
 run "Enabling ephemres-engine" systemctl enable ephemres-engine
 run "Enabling ephemres-api" systemctl enable ephemres-api
+# Always on: it polls nothing until SNMP is switched on in Settings (v3.3.6).
+run "Enabling ephemres-snmpd" systemctl enable ephemres-snmpd
 
 FLOW_ENABLED=false
 if grep -A 5 "\[flow\]" "$CONFIG_FILE" 2>/dev/null | grep -q "enabled = true"; then
@@ -540,10 +544,31 @@ if [ "$DRY_RUN" = false ]; then
     
     if [ ! -f "$CERT_DIR/ephemres.crt" ] || [ ! -f "$KEY_DIR/ephemres.key" ]; then
         echo "--> Generating self-signed SSL certificate for $DOMAIN_NAME"
+        # Browsers ignore the CN and match the address bar only against subjectAltName, so a
+        # certificate without one is refused even after an admin trusts it (GNS3 LNMP II lab,
+        # 2026-11-17). The SAN lists the configured name (as an IP entry when it is an address)
+        # and every address the server has, so https://<any of its IPs> works once trusted.
+        SAN_LIST=""
+        add_san() {
+            # add_san VALUE: an IPv4/IPv6 address becomes IP:, anything else DNS:; no duplicates.
+            local v="$1" entry
+            [ -n "$v" ] || return 0
+            if [[ "$v" =~ ^[0-9.]+$ || "$v" == *:* ]]; then entry="IP:$v"; else entry="DNS:$v"; fi
+            case ",$SAN_LIST," in *",$entry,"*) return 0 ;; esac
+            SAN_LIST="${SAN_LIST:+$SAN_LIST,}$entry"
+        }
+        add_san "$DOMAIN_NAME"
+        for addr in $(hostname -I 2>/dev/null); do
+            case "$addr" in fe80:*) continue ;; esac  # link-local: never in an address bar
+            add_san "$addr"
+        done
+        add_san "$(hostname -f 2>/dev/null || hostname)"
+        echo "    Certificate names: $SAN_LIST"
         openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
             -keyout "$KEY_DIR/ephemres.key" \
             -out "$CERT_DIR/ephemres.crt" \
-            -subj "/C=US/ST=State/L=City/O=Ephemres/CN=$DOMAIN_NAME" 2>/dev/null
+            -subj "/C=US/ST=State/L=City/O=Ephemres/CN=$DOMAIN_NAME" \
+            -addext "subjectAltName=$SAN_LIST" 2>/dev/null
         chmod 600 "$KEY_DIR/ephemres.key"
         chmod 644 "$CERT_DIR/ephemres.crt"
         echo "Self-signed certificate generated successfully."
@@ -601,6 +626,7 @@ print_header "Step 18: Starting services"
 
 run "Starting ephemres-api" systemctl start ephemres-api
 run "Starting ephemres-engine" systemctl start ephemres-engine
+run "Starting ephemres-snmpd" systemctl start ephemres-snmpd
 
 if [ "$FLOW_ENABLED" = true ]; then
     run "Starting ephemres-flowd" systemctl start ephemres-flowd
@@ -615,7 +641,7 @@ if [ "$DRY_RUN" = true ]; then
     echo "DRY RUN complete. No changes were made."
 else
     echo ""
-    echo "Ephemres v3.3.5 is now running."
+    echo "Ephemres v${RELEASE_VERSION:-?} is now running."
     echo ""
     echo "  Dashboard:  https://$DOMAIN_NAME"
     echo ""
@@ -641,11 +667,13 @@ else
     echo "  systemctl status ephemres-api"
     echo "  systemctl status ephemres-engine"
     echo "  systemctl status ephemres-flowd"
+    echo "  systemctl status ephemres-snmpd"
     echo ""
     echo "  Logs:"
     echo "  journalctl -u ephemres-api -f"
     echo "  journalctl -u ephemres-engine -f"
     echo "  journalctl -u ephemres-flowd -f"
+    echo "  journalctl -u ephemres-snmpd -f"
     echo ""
 fi
 echo "========================================================"

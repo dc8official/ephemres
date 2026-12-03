@@ -1,12 +1,15 @@
 <template>
-  <div class="settings-security-pane">
+  <!-- Settings → Discovery & topology (v3.3.6 layout): how routes to endpoints are discovered.
+       Parallel discovery joins this tab in phase 4. The lockout threshold that shared the old
+       "Security & Discovery" tab moved to Users & access. -->
+  <div class="settings-discovery-pane">
     <div class="settings-grid">
       <!-- Network Discovery & Diagnostics -->
       <div class="settings-card">
         <div class="card-header">
-          <h2 class="card-title">🌐 Network Discovery & Diagnostics</h2>
+          <h2 class="card-title">🌐 Route discovery</h2>
         </div>
-        <p class="card-desc">Control automated traceroute behavior and subnet traversal optimization.</p>
+        <p class="card-desc">How routes to endpoints are traced: how many at once, how often, and when to skip it.</p>
 
         <div class="setting-row">
           <div>
@@ -19,48 +22,73 @@
           </label>
         </div>
 
+        <!-- v3.3.6 phase 4: real controls in place of the old fixed "Max Concurrent Traces"
+             text. Both wait for the page's shared Save bar. -->
         <div class="setting-row">
           <div>
-            <label class="setting-label">Max Concurrent Traces</label>
-            <p class="setting-hint">Global concurrency semaphore bound for simultaneous diagnostic traceroutes.</p>
+            <label class="setting-label" for="discovery-parallel">Parallel route traces</label>
+            <p class="setting-hint">
+              Traceroutes run at once, within the per-router limit below. Incident and root-cause
+              traces always get 2 more slots.
+            </p>
           </div>
-          <span class="font-mono tnum font-bold">3 Traces (500ms pacing)</span>
+          <select
+            id="discovery-parallel"
+            v-model.number="settings.discoveryParallel"
+            class="form-select font-mono tnum"
+            @change="emitChange"
+          >
+            <option v-for="n in [1, 2, 3, 4, 6, 8]" :key="n" :value="n">
+              {{ n }}{{ n === 2 ? ' (default)' : '' }}
+            </option>
+          </select>
         </div>
-      </div>
 
-      <!-- Security & Access Policies -->
-      <div class="settings-card">
-        <div class="card-header">
-          <h2 class="card-title">🔒 Security & Access Policies</h2>
-        </div>
-        <p class="card-desc">Enforce session lifetime limits, brute-force throttling, and token revocation controls.</p>
-
+        <!-- v3.3.6 (build plan 11b): with one gateway every trace shares it, so this decides
+             whether "Parallel route traces" can do anything. Default 3 (2026-11-15). -->
         <div class="setting-row">
           <div>
-            <label class="setting-label">User Session Timeout</label>
-            <p class="setting-hint">How long a sign-in lasts, counted from sign-in. Activity does not extend it.</p>
+            <label class="setting-label" for="discovery-per-router">Traces through the same router at once</label>
+            <p class="setting-hint">
+              Traces that share a router, including this server's gateway, may run together up to
+              this number. Routers answer traceroute only so fast: if traces come back with gaps
+              (* * *), lower it to 1 so they take turns.
+            </p>
           </div>
-          <select v-model="settings.sessionTimeout" class="form-select font-mono tnum" @change="emitChange">
-            <option value="15">15 Minutes</option>
-            <option value="30">30 Minutes</option>
-            <option value="60">1 Hour</option>
-            <option value="120">2 Hours (Default)</option>
-            <option value="240">4 Hours</option>
+          <select
+            id="discovery-per-router"
+            v-model.number="settings.discoveryPerRouter"
+            class="form-select font-mono tnum"
+            @change="emitChange"
+          >
+            <option v-for="n in [1, 2, 3]" :key="n" :value="n">
+              {{ n }}{{ n === 3 ? ' (default)' : '' }}
+            </option>
           </select>
         </div>
 
         <div class="setting-row">
           <div>
-            <label class="setting-label">Brute-Force Lockout Threshold</label>
-            <p class="setting-hint">Consecutive failed login attempts before IP and account cooldown is applied.</p>
+            <label class="setting-label" for="rediscovery-hours">Re-trace every</label>
+            <p class="setting-hint">
+              Each endpoint's route is traced again on this schedule, spread out over the period.
+              Route changes noticed in between (a transit device down, replies arriving with a
+              different hop count, flow data) are traced straight away.
+            </p>
           </div>
-          <select v-model="settings.lockoutThreshold" class="form-select font-mono tnum" @change="emitChange">
-            <option value="3">3 Failed Attempts</option>
-            <option value="5">5 Failed Attempts (Default)</option>
-            <option value="10">10 Failed Attempts</option>
+          <select
+            id="rediscovery-hours"
+            v-model.number="settings.rediscoveryHours"
+            class="form-select font-mono tnum"
+            @change="emitChange"
+          >
+            <option :value="6">6 hours</option>
+            <option :value="12">12 hours</option>
+            <option :value="24">24 hours (default)</option>
           </select>
         </div>
       </div>
+
     </div>
   </div>
 </template>
@@ -81,7 +109,7 @@ function emitChange() {
 </script>
 
 <style scoped>
-.settings-security-pane {
+.settings-discovery-pane {
   display: flex;
   flex-direction: column;
 }
@@ -156,7 +184,6 @@ function emitChange() {
 
 .form-select:focus {
   border-color: #0ea5e9;
-  outline: none;
 }
 
 .switch {

@@ -14,6 +14,7 @@ import json
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from uuid import UUID
 
+from app.services import snmp_inventory
 from app.core.orm import AsyncSession, text
 from app.services.flow_metrics import interface_alias
 
@@ -79,8 +80,10 @@ async def flow_evidence(
 
     paths: List[Dict[str, Any]] = []
     last_seen_any: Optional[datetime.datetime] = None
+    # Interface names: manual, else SNMP's (v3.3.6).
+    named = await snmp_inventory.merged_for(db, {r["exporter_id"]: _aliases(r["aliases"]) for r in rows})
     for r in rows:
-        aliases = _aliases(r["aliases"])
+        aliases = named.get(str(r["exporter_id"]), {})
         last_seen = r["last_seen"]
         if last_seen_any is None or last_seen > last_seen_any:
             last_seen_any = last_seen
@@ -260,9 +263,33 @@ async def endpoint_flow_paths(
         {"endpoint_id": str(endpoint_id), "since": now - datetime.timedelta(days=1)},
     )
     active_since = now - datetime.timedelta(minutes=ACTIVE_PATH_MINUTES)
+    found = res.mappings().all()
+
+    ch_res = await db.execute(
+        text("""
+            SELECT c.detected_at, c.exporter_id, e.hostname AS exporter_hostname, e.flow_interface_aliases AS aliases,
+                   c.direction, c.old_out_if, host(c.old_next_hop) AS old_next_hop,
+                   c.new_out_if, host(c.new_next_hop) AS new_next_hop
+            FROM flow_route_changes c
+            JOIN endpoints e ON e.id = c.exporter_id AND e.deleted_at IS NULL AND e.endpoint_status != 'DELETED'
+            WHERE c.endpoint_id = CAST(:endpoint_id AS uuid) AND c.detected_at >= :since
+            ORDER BY c.detected_at DESC
+            LIMIT 50
+        """),
+        {"endpoint_id": str(endpoint_id), "since": now - datetime.timedelta(days=7)},
+    )
+    ch_rows = ch_res.mappings().all()
+
+    manual_by_exporter: Dict[Any, Dict[int, Dict[str, Any]]] = {}
+    for r in found:
+        manual_by_exporter.setdefault(r["exporter_id"], _aliases(r["aliases"]))
+    for c in ch_rows:
+        manual_by_exporter.setdefault(c["exporter_id"], _aliases(c["aliases"]))
+    named = await snmp_inventory.merged_for(db, manual_by_exporter)
+
     paths = []
-    for r in res.mappings().all():
-        aliases = _aliases(r["aliases"])
+    for r in found:
+        aliases = named.get(str(r["exporter_id"]), {})
         paths.append({
             "exporter_id": str(r["exporter_id"]),
             "exporter_hostname": r["exporter_hostname"],
@@ -279,22 +306,9 @@ async def endpoint_flow_paths(
             "active": r["last_seen"] >= active_since,
         })
 
-    ch_res = await db.execute(
-        text("""
-            SELECT c.detected_at, c.exporter_id, e.hostname AS exporter_hostname, e.flow_interface_aliases AS aliases,
-                   c.direction, c.old_out_if, host(c.old_next_hop) AS old_next_hop,
-                   c.new_out_if, host(c.new_next_hop) AS new_next_hop
-            FROM flow_route_changes c
-            JOIN endpoints e ON e.id = c.exporter_id AND e.deleted_at IS NULL AND e.endpoint_status != 'DELETED'
-            WHERE c.endpoint_id = CAST(:endpoint_id AS uuid) AND c.detected_at >= :since
-            ORDER BY c.detected_at DESC
-            LIMIT 50
-        """),
-        {"endpoint_id": str(endpoint_id), "since": now - datetime.timedelta(days=7)},
-    )
     changes = []
-    for c in ch_res.mappings().all():
-        aliases = _aliases(c["aliases"])
+    for c in ch_rows:
+        aliases = named.get(str(c["exporter_id"]), {})
         changes.append({
             "detected_at": _iso(c["detected_at"]),
             "exporter_id": str(c["exporter_id"]),

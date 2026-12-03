@@ -2,11 +2,13 @@
   <div id="app">
     <Toast />
     <ConfirmDialog />
+    <!-- First tab stop: lets keyboard users jump past the nav on every page. -->
+    <a v-if="showNav" href="#main-content" class="skip-link">Skip to content</a>
     <header class="app-header" v-if="showNav">
       <div class="header-inner">
         <div class="brand">
           <span class="brand-name">Ephemres</span>
-          <span class="brand-version">{{ appVersion || 'v3.3.5' }}</span>
+          <span class="brand-version">{{ appVersion }}</span>
         </div>
         <!-- Below ~1000 px the links collapse into a disclosure menu instead of wrapping. -->
         <button
@@ -25,9 +27,12 @@
           :class="{ open: navOpen }"
           aria-label="Main Navigation"
         >
-          <RouterLink to="/" class="nav-link">Dashboard</RouterLink>
-          <RouterLink to="/topology" class="nav-link">Topology Map</RouterLink>
-          <RouterLink to="/reports" class="nav-link">Reports & SLA</RouterLink>
+          <!-- These three carry the endpoint filter (site, location, tags, type, search) from
+               the current page, so a filtered view stays filtered as you move around (build plan
+               4.3, option B). Traffic and Settings don't take the filter. -->
+          <RouterLink :to="{ path: '/', query: carriedFilter }" class="nav-link">Dashboard</RouterLink>
+          <RouterLink :to="{ path: '/topology', query: carriedFilter }" class="nav-link">Topology Map</RouterLink>
+          <RouterLink :to="{ path: '/reports', query: carriedFilter }" class="nav-link">Reports & SLA</RouterLink>
           <RouterLink to="/bandwidth" class="nav-link">Traffic</RouterLink>
           <RouterLink to="/settings" class="nav-link" v-if="isAdmin">Admin Settings</RouterLink>
         </nav>
@@ -55,10 +60,16 @@
       {{ liveAnnouncement }}
     </div>
 
-    <main class="app-main">
+    <main id="main-content" class="app-main" tabindex="-1">
       <!-- The API refuses every call until a forced password change is done, so the page
-           behind the modal mounts (and loads its data) only afterwards. -->
-      <RouterView v-if="!displayPasswordModal" />
+           behind the modal mounts (and loads its data) only afterwards. Key EndpointDetail by
+           :id so navigating between monitored LLDP/CDP neighbours reloads the view. -->
+      <RouterView v-if="!displayPasswordModal" v-slot="{ Component, route: currentRoute }">
+        <component
+          :is="Component"
+          :key="currentRoute.name === 'EndpointDetail' ? currentRoute.params.id : currentRoute.name"
+        />
+      </RouterView>
     </main>
 
     <!-- Forced Password Change Modal -->
@@ -135,15 +146,20 @@ import { useToast } from 'primevue/usetoast'
 import { logout, changePassword, getVersion } from './services/api.js'
 import { currentUser, isAdmin, mustChangePassword, loadUserFromStorage, setUserState, clearUserState } from './services/auth.js'
 import { useSSE } from './composables/useSSE.js'
+import { startActivityTracker } from './composables/useActivityTracker.js'
+import { filterQueryFrom } from './composables/useEndpointFilter.js'
 
 const router = useRouter()
 const route = useRoute()
 const toast = useToast()
 const isDark = ref(true)
-const appVersion = ref('v3.3.5')
+// From package.json at build time (vite.config.js), replaced by the API's own version once it answers.
+const appVersion = ref(`v${__APP_VERSION__}`)
 const liveAnnouncement = ref('')
 const { subscribe } = useSSE()
 let unsubscribeSSE = null
+// Reports real interaction so the session's idle timeout restarts; polling does not count.
+let stopActivityTracker = null
 
 const noNavRoutes = ['/login', '/change-password']
 
@@ -162,6 +178,8 @@ function onDocumentClick(event) {
   if (!toggle && navEl.value && !navEl.value.contains(event.target)) navOpen.value = false
 }
 const showNav = computed(() => !noNavRoutes.includes(route.path))
+// The current page's endpoint filter, for the header links.
+const carriedFilter = computed(() => filterQueryFrom(route.query))
 
 // Accounts that must change their password see only this dialog. The API enforces it too: every
 // other call answers 403 until the password is changed.
@@ -193,6 +211,7 @@ function onUnavailable(event) {
 }
 
 onMounted(async () => {
+  stopActivityTracker = startActivityTracker(router)
   window.addEventListener('ephemres:unavailable', onUnavailable)
   document.addEventListener('keydown', onDocumentKeydown)
   document.addEventListener('click', onDocumentClick)
@@ -213,7 +232,7 @@ onMounted(async () => {
       appVersion.value = `v${res.data.data.version.replace(/^v/, '')}`
     }
   } catch (err) {
-    appVersion.value = 'v3.3.5'
+    appVersion.value = `v${__APP_VERSION__}`
   }
 
   // Global SSE listener for accessibility screen reader announcements
@@ -233,6 +252,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  if (stopActivityTracker) stopActivityTracker()
   window.removeEventListener('ephemres:unavailable', onUnavailable)
   if (unsubscribeSSE) unsubscribeSSE()
   document.removeEventListener('keydown', onDocumentKeydown)
@@ -296,13 +316,17 @@ async function executeChangePassword() {
 }
 
 async function handleLogout() {
-  try { 
-    await logout() 
+  // Navigate first so onBeforeRouteLeave guards (e.g. unsaved Settings) can cancel before we
+  // invalidate the server session.
+  const failure = await router.push({ path: '/login', query: { logout: '1' } })
+  if (failure) return
+  try {
+    await logout()
   } catch (err) {
     console.error('Logout error:', err)
   }
   clearUserState()
-  router.push('/login')
+  router.replace('/login')
 }
 </script>
 
@@ -433,6 +457,7 @@ button { cursor: pointer; border: none; background: none; }
   --series-flows: #8b5cf6;
   --series-rtt: #f59e0b;
   --series-transit: #64748b;
+  --series-internal: #8b5cf6;
   --series-1: #3b82f6;
   --series-2: #10b981;
   --series-3: #f59e0b;
@@ -446,6 +471,81 @@ button { cursor: pointer; border: none; background: none; }
   --control-height-sm: 28px;
   --control-height: 32px;
   --target-min: 24px;
+}
+
+/* ── Inline result of an action, shown where the action was started ── */
+.inline-alert {
+  margin: 0.5rem 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid rgba(220, 38, 38, 0.45);
+  border-radius: var(--radius-sm, 6px);
+  background: rgba(220, 38, 38, 0.08);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.inline-alert.is-ok {
+  border-color: rgba(22, 163, 74, 0.45);
+  background: rgba(22, 163, 74, 0.08);
+}
+
+/* ── Help text on keyboard focus ──
+   A title attribute only shows on mouse hover. An element that also carries the same words in
+   data-tip shows them under itself while it has keyboard focus (:focus-visible, so not after a
+   mouse click, where the title tooltip already serves). Right-aligned: these sit in panel
+   headers at the right edge, where a centred box would run off the panel. */
+[data-tip] {
+  position: relative;
+}
+[data-tip]:focus-visible::after {
+  content: attr(data-tip);
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 50;
+  width: max-content;
+  max-width: 18rem;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--border-color, #ccc);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-surface, #fff);
+  color: var(--text-primary, #111);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+}
+
+/* ── Skip link: off screen until it takes keyboard focus ── */
+.skip-link {
+  position: absolute;
+  left: 0.5rem;
+  top: -3rem;
+  z-index: 10000;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-surface, #fff);
+  color: var(--text-primary, #111);
+  border: 1px solid var(--border-color, #ccc);
+}
+.skip-link:focus {
+  top: 0.5rem;
+}
+/* The skip link's target takes focus only from script or the link, so no ring on it. */
+#main-content:focus {
+  outline: none;
+}
+
+/* ── Honour the OS "reduce motion" setting: no animation or transition anywhere ── */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 /* ── Focus Outlines for Keyboard Accessibility (WCAG 2.1 AA) ── */
@@ -600,7 +700,7 @@ h1, h2, h3, h4, h5, h6,
 }
 
 .brand-version {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   color: var(--text-muted);
   background: var(--bg-surface-selected);
@@ -737,7 +837,7 @@ h1, h2, h3, h4, h5, h6,
 }
 
 .role-tag {
-  font-size: 11px;
+  font-size: 12px;
   color: #3B82F6;
   font-weight: 700;
 }
@@ -775,7 +875,7 @@ h1, h2, h3, h4, h5, h6,
   gap: 6px;
   padding: 3px 8px;
   border-radius: var(--radius-sm, 4px);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -927,7 +1027,7 @@ h1, h2, h3, h4, h5, h6,
   padding: 0.625rem 0.875rem;
   border-bottom: 1px solid var(--border-color);
   text-transform: uppercase;
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   letter-spacing: 0.05em;
   user-select: none;
 }

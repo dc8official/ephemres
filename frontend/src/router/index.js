@@ -43,6 +43,13 @@ const routes = [
     name: 'EndpointDetail',
     component: () => import('../views/EndpointDetailView.vue'),
   },
+  // Anything else: a page that says so, instead of an empty content area. It must stay last;
+  // signed-out visitors still go to /login first (beforeEach below).
+  {
+    path: '/:pathMatch(.*)*',
+    name: 'NotFound',
+    component: () => import('../views/NotFoundView.vue'),
+  },
 ]
 
 const router = createRouter({
@@ -59,7 +66,7 @@ router.beforeEach((to, from, next) => {
 
   if (to.path !== '/login' && !isAuthenticated) {
     next('/login')
-  } else if (to.path === '/login' && isAuthenticated) {
+  } else if (to.path === '/login' && isAuthenticated && to.query.logout !== '1') {
     next('/')
   } else {
     next()

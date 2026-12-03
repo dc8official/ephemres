@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Ephemres Network Monitoring Platform — Database Backup Restore Utility
-# Cross-Version Restoration Engine (v3.1.35s, v3.2.0, v3.3.0, v3.3.1n, v3.3.2v -> v3.3.5)
+# Cross-Version Restoration Engine (v3.1.35s, v3.2.0, v3.3.0, v3.3.1n, v3.3.2v, v3.3.5 -> v3.3.6)
 # ==============================================================================
 set -eo pipefail
 
@@ -191,7 +191,7 @@ fi
 # 4. Stop Daemons Prior to Live Restore
 if [[ -z "${DRY_RUN}" ]]; then
     echo -e "\n${BLUE}[INFO] Pausing platform services for database consistency...${NC}"
-    systemctl stop ephemres-api ephemres-engine ephemres-flowd 2>/dev/null || true
+    systemctl stop ephemres-api ephemres-engine ephemres-flowd ephemres-snmpd 2>/dev/null || true
 fi
 
 # 5. Execute Restore Engine
@@ -209,8 +209,10 @@ PYTHONPATH="${INSTALL_DIR}:${INSTALL_DIR}/backend:.:backend" "${PYTHON_BIN}" -m 
 # 6. Restart Platform Services, also after a failed restore so the platform does not stay down
 if [[ -z "${DRY_RUN}" ]]; then
     echo -e "\n${BLUE}[INFO] Clearing stale FastStore shared-memory state and restarting platform services...${NC}"
+    rm -f /run/ephemres/ephemres_faststore* /dev/shm/ephemres_faststore* 2>/dev/null || true
     systemctl restart ephemres-api ephemres-engine 2>/dev/null || true
     systemctl is-enabled ephemres-flowd &>/dev/null && systemctl restart ephemres-flowd 2>/dev/null || true
+    systemctl is-enabled ephemres-snmpd &>/dev/null && systemctl restart ephemres-snmpd 2>/dev/null || true
 fi
 
 if [[ ${RESTORE_STATUS} -ne 0 ]]; then

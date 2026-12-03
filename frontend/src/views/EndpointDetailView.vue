@@ -246,6 +246,16 @@
           <EndpointRcaDetail :endpointId="endpointId" :endpoint="endpoint" />
         </div>
 
+        <!-- Route in use and normal route, with the route-change log (v3.3.6) -->
+        <div class="visualizer-container">
+          <EndpointRoutePanel :endpoint-id="String(endpointId)" />
+        </div>
+
+        <!-- SNMP status, interfaces and interface events (v3.3.6); hidden without SNMP -->
+        <div v-if="endpoint && endpoint.snmp_credential_id" class="visualizer-container">
+          <EndpointSnmpPanel :endpoint-id="String(endpointId)" />
+        </div>
+
         <!-- State Timeline Component -->
         <div class="visualizer-container">
           <div class="panel-header">
@@ -296,14 +306,14 @@
             <table class="audit-table">
               <thead>
                 <tr>
-                  <th>Start Time (Local)</th>
-                  <th>End Time (Local)</th>
-                  <th>Duration</th>
-                  <th>Operational State</th>
-                  <th>Detailed State</th>
-                  <th>Health Score</th>
-                  <th>Avg RTT</th>
-                  <th>Cycles</th>
+                  <th scope="col">Start Time (Local)</th>
+                  <th scope="col">End Time (Local)</th>
+                  <th scope="col">Duration</th>
+                  <th scope="col">Operational State</th>
+                  <th scope="col">Detailed State</th>
+                  <th scope="col">Health Score</th>
+                  <th scope="col">Avg RTT</th>
+                  <th scope="col">Cycles</th>
                 </tr>
               </thead>
               <tbody>
@@ -432,6 +442,8 @@
                         <span class="iface-tag tnum">if{{ iface.idx }}</span>
                         <span class="iface-name" :title="iface.name">{{ iface.name }}</span>
                         <span v-if="iface.role === 'wan'" class="iface-wan" title="WAN link: counted in edge totals">WAN</span>
+                        <!-- v3.3.6: figures from the device's counters, not flow samples. -->
+                        <span v-if="iface.trafficSource === 'snmp'" class="iface-wan iface-snmp" title="Traffic from the device's SNMP counters (exact)">SNMP</span>
                         <span v-if="iface.speedConfigured && iface.speed_mbps" class="iface-speed tnum text-muted text-xs">({{ formatSpeedLabel(iface.speed_mbps) }})</span>
                         <span v-else class="iface-speed iface-speed-unset text-xs" title="Set the link speed to see utilization">(speed not set)</span>
                       </div>
@@ -566,13 +578,13 @@
               <table class="dense-table" aria-label="Paths seen in flows">
                 <thead>
                   <tr>
-                    <th>Router</th>
-                    <th>Direction</th>
-                    <th>In</th>
-                    <th>Out</th>
-                    <th>Next hop</th>
-                    <th class="text-right">Volume</th>
-                    <th>Last seen</th>
+                    <th scope="col">Router</th>
+                    <th scope="col">Direction</th>
+                    <th scope="col">In</th>
+                    <th scope="col">Out</th>
+                    <th scope="col">Next hop</th>
+                    <th scope="col" class="text-right">Volume</th>
+                    <th scope="col">Last seen</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -604,7 +616,7 @@
           <!-- Conversations through (exporter) or with (participant) this device, server-filtered -->
           <ConversationsPanel
             :window="flowWindow"
-            :exporter-id="flowMode === 'exporter' ? endpointId : null"
+            :scope="flowMode === 'exporter' ? endpointId : null"
             :endpoint-id="flowMode === 'participant' ? endpointId : null"
             v-model:ip="convIp"
             v-model:port="convPort"
@@ -620,9 +632,9 @@
 
     <!-- Admin Endpoint Settings Modal -->
     <div class="modal-overlay" v-if="showSettingsModal" @click.self="showSettingsModal = false">
-      <div class="modal-card wide">
+      <div role="dialog" aria-modal="true" aria-labelledby="ep-modal-1-title" class="modal-card wide">
         <div class="modal-header">
-          <h3>⚙️ Endpoint Governance & Settings</h3>
+          <h3 id="ep-modal-1-title">⚙️ Endpoint Governance & Settings</h3>
           <button class="btn-close" @click="showSettingsModal = false">✕</button>
         </div>
 
@@ -701,6 +713,8 @@
             </div>
           </div>
 
+          <!-- Result of Save or Run Route Discovery, shown by the buttons instead of a blocking alert(). -->
+          <div v-if="settingsNotice" class="inline-alert" :class="{ 'is-ok': settingsNotice.ok }" :role="settingsNotice.ok ? 'status' : 'alert'">{{ settingsNotice.text }}</div>
           <div class="modal-footer-bar">
             <button type="button" class="btn-discovery" @click="triggerDiscovery" :disabled="discovering">
               <span v-if="discovering">Discovering...</span>
@@ -719,9 +733,9 @@
 
     <!-- Interface Configuration Modal -->
     <div class="modal-overlay" v-if="showInterfaceModal" @click.self="showInterfaceModal = false">
-      <div class="modal-card wide">
+      <div role="dialog" aria-modal="true" aria-labelledby="ep-modal-2-title" class="modal-card wide">
         <div class="modal-header">
-          <h3>⚙️ Configure Router Interface Aliases & Speeds</h3>
+          <h3 id="ep-modal-2-title">⚙️ Configure Router Interface Aliases & Speeds</h3>
           <button class="btn-close" @click="showInterfaceModal = false">✕</button>
         </div>
 
@@ -732,14 +746,13 @@
           </p>
 
           <div class="interface-config-list">
-            <div
-              v-for="(iface, i) in editingInterfaces"
-              :key="i"
-              class="interface-config-row"
-            >
+            <!-- Each row, and under a WAN row its traffic alert rule (v3.3.6). -->
+            <div v-for="(iface, i) in editingInterfaces" :key="i" class="iface-row-wrap">
+            <div class="interface-config-row">
               <div class="form-group idx-col">
-                <label v-if="i === 0">ifIndex *</label>
+                <label :for="`iface-idx-${i}`" :class="{ 'row-label-repeat': i > 0 }">ifIndex *</label>
                 <input
+                  :id="`iface-idx-${i}`"
                   type="number"
                   v-model.number="iface.index"
                   min="1"
@@ -751,28 +764,29 @@
               </div>
 
               <div class="form-group name-col">
-                <label v-if="i === 0">Interface Name / Alias *</label>
+                <label :for="`iface-name-${i}`" :class="{ 'row-label-repeat': i > 0 }">Interface Name / Alias</label>
                 <input
+                  :id="`iface-name-${i}`"
                   type="text"
                   v-model="iface.name"
-                  required
-                  placeholder="e.g. GigabitEthernet0/1 or WAN-Uplink"
+                  :placeholder="iface.snmpName || 'e.g. GigabitEthernet0/1 or WAN-Uplink'"
+                  :title="iface.snmpName ? `Empty: the device's own name (${iface.snmpName}) is shown` : null"
                   class="form-input"
                 />
               </div>
 
               <div class="form-group role-col">
-                <label v-if="i === 0" :for="`iface-role-${i}`">Role</label>
-                <select :id="`iface-role-${i}`" v-model="iface.role" class="form-select" :aria-label="i === 0 ? undefined : 'Role'">
+                <label :for="`iface-role-${i}`" :class="{ 'row-label-repeat': i > 0 }">Role</label>
+                <select :id="`iface-role-${i}`" v-model="iface.role" class="form-select">
                   <option value="lan">Internal</option>
                   <option value="wan">WAN (edge)</option>
                 </select>
               </div>
 
               <div class="form-group preset-col">
-                <label v-if="i === 0">Speed Preset</label>
-                <select v-model="iface.preset" @change="onPresetChange(iface)" class="form-select">
-                  <option value="unset">Not set</option>
+                <label :for="`iface-preset-${i}`" :class="{ 'row-label-repeat': i > 0 }">Speed Preset</label>
+                <select :id="`iface-preset-${i}`" v-model="iface.preset" @change="onPresetChange(iface)" class="form-select">
+                  <option value="unset">{{ iface.snmpSpeed ? `From SNMP: ${formatMbps(iface.snmpSpeed)}` : 'Not set' }}</option>
                   <option :value="10">10 Mbps (Ethernet)</option>
                   <option :value="100">100 Mbps (FastEth)</option>
                   <option :value="1000">1 Gbps (GigEth)</option>
@@ -784,8 +798,9 @@
               </div>
 
               <div class="form-group speed-col" v-if="iface.preset === 'custom'">
-                <label v-if="i === 0">Mbps</label>
+                <label :for="`iface-mbps-${i}`" :class="{ 'row-label-repeat': i > 0 }">Mbps</label>
                 <input
+                  :id="`iface-mbps-${i}`"
                   type="number"
                   v-model.number="iface.speed_mbps"
                   min="1"
@@ -806,6 +821,13 @@
                 </button>
               </div>
             </div>
+            <InterfaceAlertControl
+              v-if="iface.role === 'wan'"
+              v-model="iface.alert"
+              :has-speed="(iface.preset !== 'unset' && Number(iface.speed_mbps) > 0) || !!iface.snmpSpeed"
+              class="iface-alert-line"
+            />
+            </div>
           </div>
 
           <div class="add-row-action">
@@ -814,6 +836,7 @@
             </button>
           </div>
 
+          <div v-if="interfaceError" class="inline-alert" role="alert">{{ interfaceError }}</div>
           <div class="modal-footer-bar">
             <div class="footer-buttons" style="margin-left: auto;">
               <button type="button" class="btn-secondary" @click="showInterfaceModal = false">Cancel</button>
@@ -830,6 +853,7 @@
 
 <script setup>
 import { ref, shallowRef, onMounted, onBeforeUnmount, computed, watch } from 'vue'
+import { useModalDialog } from '../composables/useModalDialog.js'
 import { useRoute, useRouter, RouterLink } from 'vue-router'
 import { getEndpoint, getUptimeReport, getEndpointEvents, updateEndpoint, refreshEndpointBaseline, logout, getTrafficSeries, getInterfaceTelemetry, updateEndpointInterfaces, getProbeSeries, getEndpointFlowPaths } from '../services/api.js'
 import { user, isAdmin, loadUserFromStorage, clearUserState } from '../services/auth.js'
@@ -839,6 +863,8 @@ import ProbeTrendPanel from '../components/ProbeTrendPanel.vue'
 import ConversationsPanel from '../components/traffic/ConversationsPanel.vue'
 import PanelHeader from '../components/ui/PanelHeader.vue'
 import EndpointRcaDetail from '../components/EndpointRcaDetail.vue'
+import EndpointRoutePanel from '../components/EndpointRoutePanel.vue'
+import EndpointSnmpPanel from '../components/EndpointSnmpPanel.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import { Line as LineChart } from 'vue-chartjs'
 import {
@@ -872,7 +898,8 @@ import { formatBps, formatBytes, formatPps } from '../utils/format.js'
 import { summarizeSeries } from '../utils/chartSummary.js'
 import { DEFAULT_SLA_TARGET, uptimeTone, utilizationTone } from '../utils/statusTone.js'
 import { isMonitored } from '../utils/endpointState.js'
-import { aliasesPayload, applyPreset, editRow, rowsFromAliases } from '../utils/interfaceConfig.js'
+import { aliasesPayload, applyPreset, editRow, rowsFromAliases, rowFromTelemetry, formatMbps } from '../utils/interfaceConfig.js'
+import InterfaceAlertControl from '../components/ui/InterfaceAlertControl.vue'
 import SegmentedControl from '../components/ui/SegmentedControl.vue'
 import TimeRangePicker from '../components/ui/TimeRangePicker.vue'
 
@@ -1006,6 +1033,8 @@ const interfaceTelemetry = shallowRef([])
 const selectedCorrelatedInterfaceIdx = ref(null)
 const showInterfaceModal = ref(false)
 const savingInterfaces = ref(false)
+// Shown inside the interface modal, next to the Save button that caused it.
+const interfaceError = ref(null)
 const editingInterfaces = ref([])
 
 function switchPerspective(persp) {
@@ -1158,6 +1187,7 @@ const interfaceMeters = computed(() => {
       speed_mbps: item.speed_mbps,
       speedConfigured: item.speed_configured !== false,
       role: item.role,
+      trafficSource: item.traffic_source,
       ingressBps: item.in_bps,
       egressBps: item.out_bps,
       utilization: item.utilization_percentage,
@@ -1196,12 +1226,7 @@ const interfaceMeters = computed(() => {
 
 function openInterfaceModal() {
   const current = interfaceTelemetry.value || []
-  let rows = current.map((item) => editRow(
-    Number(item.interface_idx) || 1,
-    item.name || `GigabitEthernet0/${item.interface_idx}`,
-    item.speed_configured === false ? null : item.speed_mbps,
-    item.role,
-  ))
+  let rows = current.map((item) => rowFromTelemetry(item))
   if (rows.length === 0) {
     rows = rowsFromAliases(endpoint.value?.flow_interface_aliases)
   }
@@ -1213,7 +1238,7 @@ function openInterfaceModal() {
 }
 
 function addInterfaceRow() {
-  const nextIdx = (editingInterfaces.value.length + 1)
+  const nextIdx = editingInterfaces.value.reduce((max, r) => Math.max(max, Number(r.index) || 0), 0) + 1
   editingInterfaces.value.push(editRow(nextIdx, `GigabitEthernet0/${nextIdx}`, null, 'lan'))
 }
 
@@ -1228,6 +1253,7 @@ function onPresetChange(row) {
 async function saveInterfaces() {
   if (!endpoint.value) return
   savingInterfaces.value = true
+  interfaceError.value = null
   try {
     const payload = aliasesPayload(editingInterfaces.value)
     await updateEndpointInterfaces(endpoint.value.id, payload)
@@ -1236,7 +1262,7 @@ async function saveInterfaces() {
     await loadFlowTelemetry()
   } catch (err) {
     console.error('Failed to update interfaces:', err)
-    alert(err.response?.data?.detail || 'Failed to update interfaces.')
+    interfaceError.value = err.response?.data?.detail || 'Failed to update interfaces.'
   } finally {
     savingInterfaces.value = false
   }
@@ -1335,6 +1361,8 @@ const toggleTheme = () => {
 const showSettingsModal = ref(false)
 const savingSettings = ref(false)
 const discovering = ref(false)
+// { ok, text } for the settings modal: a failed save, or how route discovery went.
+const settingsNotice = ref(null)
 const editForm = ref({
   hostname: '',
   ip_address: '',
@@ -1371,14 +1399,14 @@ function openSettingsModal() {
 
 async function saveEndpointSettings() {
   savingSettings.value = true
+  settingsNotice.value = null
   try {
     await updateEndpoint(endpointId, editForm.value)
     showSettingsModal.value = false
     await loadData()
-    alert('Endpoint settings updated successfully.')
   } catch (err) {
     console.error('Failed to update endpoint settings:', err)
-    alert(err.response?.data?.detail || 'Failed to update settings.')
+    settingsNotice.value = { ok: false, text: err.response?.data?.detail || 'Failed to update settings.' }
   } finally {
     savingSettings.value = false
   }
@@ -1386,13 +1414,14 @@ async function saveEndpointSettings() {
 
 async function triggerDiscovery() {
   discovering.value = true
+  settingsNotice.value = null
   try {
     await refreshEndpointBaseline(endpointId)
-    alert('Route discovery executed successfully. Baseline updated.')
+    settingsNotice.value = { ok: true, text: 'Route discovery ran. Baseline updated.' }
     await loadData()
   } catch (err) {
     console.error('Route discovery failed:', err)
-    alert(err.response?.data?.detail || 'Route discovery failed.')
+    settingsNotice.value = { ok: false, text: err.response?.data?.detail || 'Route discovery failed.' }
   } finally {
     discovering.value = false
   }
@@ -1603,6 +1632,12 @@ const handleLogout = async () => {
     router.push('/login')
   }
 }
+
+// Escape, focus and Tab handling for the modals; reopening one starts without the last attempt's message.
+useModalDialog(showSettingsModal, () => { showSettingsModal.value = false })
+useModalDialog(showInterfaceModal, () => { showInterfaceModal.value = false })
+watch(showSettingsModal, () => { settingsNotice.value = null })
+watch(showInterfaceModal, () => { interfaceError.value = null })
 
 onMounted(() => {
   const currentTheme = localStorage.getItem('theme') || 'dark'
@@ -2215,7 +2250,6 @@ h2 {
   font-size: 0.8rem;
   padding: 0.2rem 0.5rem;
   border-radius: 3px;
-  outline: none;
   cursor: pointer;
   transition: border-color 0.15s ease;
 }
@@ -2587,6 +2621,10 @@ h2 {
   color: var(--text-muted);
 }
 
+.iface-wan.iface-snmp {
+  color: #0ea5e9;
+}
+
 .iface-wan {
   flex-shrink: 0;
   padding: 0 5px;
@@ -2618,6 +2656,16 @@ h2 {
   overflow-y: auto;
   margin-bottom: 12px;
   padding-right: 4px;
+}
+
+.iface-row-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.iface-alert-line {
+  padding: 0 12px 4px;
 }
 
 .interface-config-row {
@@ -2730,7 +2778,6 @@ h2 {
   font-size: 0.8125rem;
   font-family: var(--font-sans);
   cursor: pointer;
-  outline: none;
   transition: border-color 0.15s;
 }
 
@@ -2746,5 +2793,42 @@ h2 {
   align-items: center;
   flex-wrap: wrap;
   gap: 12px;
+}
+
+/* Interface editor rows (v3.3.6). Every row has its own labels, so each field is named for
+   screen readers; past the first row they are hidden while the columns line up under the first
+   row's. A label never wraps: in a narrow window "Interface Name / Alias" used to wrap into the
+   Role label. Below 820 px the name takes a line of its own and every row shows its labels. */
+.interface-config-row label {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.interface-config-row .name-col {
+  min-width: 8rem;
+}
+.row-label-repeat {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+@media (max-width: 820px) {
+  .interface-config-row {
+    flex-wrap: wrap;
+  }
+  .interface-config-row .name-col {
+    flex: 1 1 100%;
+    order: -1;
+  }
+  .row-label-repeat {
+    position: static;
+    width: auto;
+    height: auto;
+    clip: auto;
+  }
 }
 </style>
