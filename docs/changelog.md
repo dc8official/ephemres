@@ -41,7 +41,7 @@ The versioning format follows [Semantic Versioning](https://semver.org/).
 
 | Upgrade Domain | Technical Implementation | Operational & Performance Benefit |
 | :--- | :--- | :--- |
-| **Five Tabs by Task** | Users & access (accounts, sessions, sign-in lockout) · Discovery & topology (Layer-2 bypass) · Data collection (NetFlow/IPFIX, sampling, performance mode) · Alerts · Organization (branding, renaming sites/locations/tags). Old `?tab=performance` / `?tab=security` links still open the right tab. The fixed "Max Concurrent Traces" text is gone. | Each setting sits with the feature it changes; later phases add parallel traces, SNMP and sFlow to the matching tab. |
+| **Five Tabs by Task** | Users & access (accounts, sessions, sign-in lockout) · Discovery & topology (Layer-2 bypass) · Data collection (NetFlow/IPFIX, sampling, performance mode) · Alerts · Organization (branding, renaming sites/locations/tags). Old `?tab=performance` / `?tab=security` links still open the right tab. The fixed "Max Concurrent Traces" text is gone. | Each setting sits with the feature it changes; parallel traces, SNMP, and sFlow sit in the matching tabs. |
 | **One Save Behaviour** | Every plain setting, branding included, waits for one Save / Discard bar on any tab, with a dot on tabs that have unsaved changes; lists (users, alert channels, renames) save when their dialog is confirmed. | No more guessing which tab saves where. |
 
 ### 🛰️ Topology: Faster Route Rediscovery and a Failover-Aware Baseline
@@ -82,7 +82,7 @@ The versioning format follows [Semantic Versioning](https://semver.org/).
 | **Content-Security-Policy** | `deploy/nginx.conf.template` sends a policy on the page: scripts, styles, fonts, images and connections from this server only (inline style attributes and `data:` images allowed), no plugins, no framing by other sites. `deploy/upgrade.sh` (`ensure_nginx_csp`) also inserts the policy into existing standard nginx sites automatically (with backup and `nginx -t` rollback on failure). | A script injected into a page cannot be loaded from, or send data to, another host. Hand-edited sites and kept legacy `netmon` sites are left alone with a notice. |
 | **Dead Front-End Calls Removed** | `getAvailabilityReport` and `exportTelemetryCsv` in `api.js` called routes that do not exist and were used nowhere. | Less to mislead. |
 
-### 🔁 Conversations, Names, Traces and Baselines (decided 2026-11-15)
+### 🔁 Conversations, Names, Traces and Baselines
 
 | Upgrade Domain | Technical Implementation | Operational & Performance Benefit |
 | :--- | :--- | :--- |
@@ -100,7 +100,7 @@ The versioning format follows [Semantic Versioning](https://semver.org/).
 
 ### 📊 Traffic Page Rebuilt: Each WAN Link Now, and Usual
 
-From the review in `docs/architecture/traffic-page-review-2026-11-13.md`. No migration.
+No database migration required.
 
 | Upgrade Domain | Technical Implementation | Operational & Performance Benefit |
 | :--- | :--- | :--- |
@@ -134,7 +134,7 @@ From the review in `docs/architecture/traffic-page-review-2026-11-13.md`. No mig
 | **Interface Traffic From SNMP Counters (`0027`)** | Every poll reads the interface counters with the status (64-bit where answered; errors, discards, discontinuity time) and stores per-minute deltas in `snmp_interface_minute_rollups` (hypertable, 7 days) with an hourly continuous aggregate (365 days). Deltas use the device's uptime clock, are shared across the minutes they span, and are dropped across resets, long gaps or impossible rates; readings survive a restart (`snmp_device_state.counters`). `services/interface_traffic.py` makes interface charts and table, WAN totals and chart, traffic alerts and the PDF read SNMP minutes where present and flow minutes otherwise; an **SNMP** badge marks those interfaces. | Exact interface traffic where devices answer SNMP, even with no flow export; no gap or double count at the switch-over. |
 | **Names and Speeds From SNMP** | `services/snmp_inventory.py` merges SNMP under the typed values for the Traffic page, WAN totals, traffic alerts, PDF and route paths: typed name, else `ifAlias`, else `ifName`; typed speed, else `ifHighSpeed`. Editors show SNMP values as greyed defaults and store only typed ones (an interface name is now optional). Typed entries follow renumbered interfaces. | No more typing interface names; a contracted speed still overrides the port speed. |
 | **Any-Vendor SNMPv3 and Device Profiles** | AES-192/256 with both key-stretching methods (net-snmp style `aes192`/`aes256`, Cisco style `aes192c`/`aes256c`) and 3DES, checked against the drafts' published keys, NIST vectors and a Cisco agent; one password for both (Meraki, UniFi); SNMPv3 context names; LLDP-V2-MIB fallback; `ifCounterDiscontinuityTime`; GETNEXT fallback when GETBULK goes unanswered. `monitoring/snmp/profile.py` records what each device answers and its quirks, so polls skip what it drops. Based on `docs/architecture/snmp-vendor-research.md`. | Works with whatever SNMPv3 settings a Cisco, Juniper, Aruba, Meraki, UniFi, Sophos, Fortinet or MikroTik device offers, without vendor-specific code. |
-| **Device Survey** | `python -m monitoring.snmp.survey <host>` reads system info, interfaces (64-bit counters, speeds, errors, twice to show traffic), IPv4 addresses, LLDP and CDP neighbours, and reports what the device answers, what it did not, and what a read costs. Secrets only from the environment or a prompt; `--json` for the full report. See `docs/snmp-guide.md`. | Shows what Meraki, Sophos and other branch devices really expose before the poller's scope is fixed. |
+| **Device Survey** | `python -m monitoring.snmp.survey <host>` reads system info, interfaces (64-bit counters, speeds, errors, twice to show traffic), IPv4 addresses, LLDP and CDP neighbours, and reports what the device answers, what it did not, and what a read costs. Secrets only from the environment or a prompt; `--json` for the full report. See `docs/snmp-guide.md`. | Shows exactly which MIBs, counters, and neighbour tables a device exposes before enrolling it in polling. |
 
 ### 🧰 Upgrades That Land the Release, and Never Leave Monitoring Down
 
