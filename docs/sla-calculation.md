@@ -8,8 +8,8 @@ This document outlines the mathematical principles, state machine transitions, a
 Traditional monitoring tools send a single ICMP Echo Request every 60 seconds. In that model, a single dropped packet due to transient congestion falsely records a full minute of downtime (a 1.67% SLA penalty over an hour).
 
 Ephemres eliminates false-positive SLA penalties through **5-Ping Sub-Cycle Burst Sweeping**:
-* **1-Minute Master Cycle**: Every monitored endpoint is evaluated once per 60-second window.
-* **5-Ping Sub-Cycle Sweep**: Within each 60-second window, `ephemres-engine` (`monitoring/engine.py`) dispatches **5 ICMP Echo Requests** spaced **8.0 seconds apart**, each with a **2.0-second reply timeout** (~32s typical, 42s worst case). Count and spacing come from `[monitoring] ping_count` / `ping_interval_seconds`.
+* **1-Minute Master Cycle**: Every monitored endpoint is evaluated once per fixed 60-second window (`CYCLE_SECONDS = 60.0`).
+* **5-Ping Sub-Cycle Sweep**: Within each 60-second window, `ephemres-engine` (`monitoring/engine.py`) dispatches **5 ICMP Echo Requests** spaced **8.0 seconds apart**, each with a **2.0-second reply timeout** (~32s typical, 42s worst case). Count and spacing come from `[monitoring] ping_count` / `ping_interval_seconds` via `resolve_ping_plan()`, falling back to `5` pings @ `8.0 s` if `count × 2 + (count - 1) × interval > 55 s`.
 * **Metrics Captured per Cycle** (`PingResult` in `monitoring/ping.py`, stored on `endpoint_events` and per-cycle in `endpoint_probe_samples`):
   * `success_count`: replies received (`0` to `5`)
   * `failed_count`: probes without a reply
@@ -21,14 +21,14 @@ Ephemres eliminates false-positive SLA penalties through **5-Ping Sub-Cycle Burs
 ---
 
 ## 2. Four-State Classification Matrix
-At the conclusion of each 5-ping cycle, `classify_ping_result()` (`monitoring/ping.py`) returns an operational state (`UP` / `DOWN`) and one of four detailed states. Loss sets the state; when all 5 replies arrive, latency is checked against the endpoint's hour-of-week baseline, in the server's local hours since v3.3.6 (endpoints with no baseline history yet, such as during their first 7 days or hours with null baseline data, judge state by loss alone):
+At the conclusion of each 5-ping cycle, `classify_ping_result()` (`monitoring/ping.py`) returns an operational state (`UP` / `DOWN`) and one of four detailed states. Loss sets the state; when all 5 replies arrive, latency is checked against the endpoint's hour-of-week baseline in the server's local timezone (endpoints with no baseline history yet, such as during their first 7 days or hours with null baseline data, judge state by loss alone):
 
 | Operational State | Packets Lost (out of 5) | Packet Loss % | SLA Availability Credit | Operational Meaning |
 | :--- | :--- | :--- | :--- | :--- |
-| **`UP`** | `0` | `0%` | **Counted as Available (`1.0`)** | Healthy link: zero packet loss and average RTT within `μ + 3σ` of the baseline (or link with no baseline history yet; σ floored at 2 ms). |
+| **`UP`** | `0` | `0%` | **Counted as Available (`1.0`)** | Healthy link: zero packet loss and average RTT within `μ + 3σ` of the baseline (or link with no baseline history yet; positive `σ` is floored at `2 ms`, and a `0` or `NULL` historical spread defaults to `15.0 ms`). |
 | **`UP-UNSTABLE`** | `1 – 2`, or `0` with RTT `> μ + 3σ` | `0% – 40%` | **Counted as Available (`1.0`)** | Link is reachable and passing traffic, but experiencing minor loss or abnormal latency (when baseline history exists). Triggers early warning visibility without penalizing contractual uptime SLA. |
-| **`DOWN-UNSTABLE`** | `3 – 4` | `60% – 80%` | **Counted as Unavailable (`0.0`)** | Severe packet loss rendering synchronous protocols unusable. Triggers degradation alerting and deducts from SLA availability. |
-| **`DOWN`** | `5` | `100%` | **Counted as Unavailable (`0.0`)** | Complete loss of reachability across the entire sweep. Triggers critical outage alerting. |
+| **`DOWN-UNSTABLE`** | `3 – 4` | `60% – 80%` | **Counted as Unavailable (`0.0`)** | Severe packet loss rendering synchronous protocols unusable. Triggers standard `DOWN` operational alerting (detailed states are not matched as separate alert severities) and deducts from SLA availability. |
+| **`DOWN`** | `5` | `100%` | **Counted as Unavailable (`0.0`)** | Complete loss of reachability across the entire sweep. Triggers standard `DOWN` operational alerting. |
 
 ---
 
@@ -50,7 +50,7 @@ stateDiagram-v2
 Consequences worth knowing:
 * A single good cycle during an outage (or a single bad cycle while healthy) resets the count, so brief flaps never change the recorded state.
 * Because confirmation compares detailed states, an endpoint alternating between `DOWN` and `DOWN-UNSTABLE` restarts the count every cycle and stays in its previous confirmed state until one of them repeats N times.
-* A brand-new endpoint has no confirmed state yet: its first cycle result is recorded directly as the initial state. If that state is down, it alerts once N cycles in a row have confirmed it, like any other change, so one lost ping on a new device sends nothing. An engine restart inside those few minutes forgets the pending alert.
+* A brand-new endpoint has no confirmed state yet: immediately upon onboarding, `ephemres-engine` sends a single-ping (`count=1`) baseline validation probe and records that result directly as the initial state. If that probe fails (`DOWN`), it counts as confirmation 1 of `N`, and `ephemres-engine` emits the alert once `N - 1` subsequent full-cycle `DOWN` confirmations occur (requiring `N` consecutive failures total). An engine restart before confirmation completes clears the pending alert counter.
 
 ---
 
@@ -60,18 +60,20 @@ Consequences worth knowing:
 If the monitoring server itself loses power or undergoes scheduled maintenance, traditional monitoring tools record the missing intervals as "outages" for all monitored clients, skewing SLA reports.
 
 ### The Ephemres Blackout Neutralization Formula
-Ephemres computes availability exclusively over monitored lifetime intervals:
+Ephemres computes availability in seconds exclusively over monitored intervals inside the requested reporting window `[effective_start, effective_end]`, where `effective_start = max(window_start, created_at)` and `effective_end = min(window_end, now)`:
 
 ```
-SLA Availability (%) = [ T_online / (T_monitored_lifetime - T_blackout_neutralized) ] * 100
+SLA Availability (%) = clamp(0, 100, round([ T_online / (T_monitored_window - T_blackout_neutralized) ] * 100, 2))
 ```
 
 Where:
-* `T_online`: Cumulative minutes where `operational_state = 'UP'`.
-* `T_monitored_lifetime`: Total elapsed minutes since the endpoint was onboarded.
-* `T_blackout_neutralized`: Server downtime or excluded maintenance periods during which the monitoring engine was offline.
-* **How engine downtime is recorded (v3.3.5)**: every probe cycle stores its time on the endpoint's open period. When the engine starts, it closes each period it left open at that period's last cycle, and records one `monitoring_service_events` row (`SERVICE_RESTART`) from the earliest of those last cycles until the first cycles after the start have run (about two and a half minutes later). That row is `T_blackout_neutralized`. Stops, crashes, reboots and upgrades are all covered, since nothing has to run at shutdown. If the engine stops again before it has run a cycle, the same gap stays open through the next start, so a crash loop or a chain of reboots is recorded as one gap. Periods last probed more than 5 minutes before the others (endpoints paused before the stop) don't extend the gap. An endpoint in the same state before and after the gap keeps its "In state since".
-  * Before v3.3.5 no gap was recorded: the engine closed the open periods when it started again, so the downtime counted as whatever state the endpoint was in, and the minute or so before its first new cycle counted against it. Reports over that older history keep those figures.
-* **Passive / Unmonitored Endpoint Exclusion**: Endpoints with `monitoring_enabled = false` (such as passive `FLOW_EXPORTER` routers or paused devices) are excluded from Fleet SLA averages, report uptime durations, and executive PDF SLA summaries so non-pingable devices never artificially inflate or penalize fleet availability.
+* `T_online`: Cumulative seconds where `operational_state = 'UP'` within `[effective_start, effective_end]`, minus any overlap with merged monitoring gap intervals (time inside a gap is excluded from both numerator and denominator so it counts as neither up nor down).
+* `T_monitored_window`: Total elapsed seconds (`effective_end - effective_start`, floored at `0`) across the clipped reporting window.
+* `T_blackout_neutralized`: Total seconds covered by merged `monitoring_service_events` gap intervals (`SERVICE_RESTART` and `DATABASE_DISCONNECT`) overlapping `[effective_start, effective_end]`. Overlapping gaps are merged first so no interval is subtracted twice. When `T_monitored_window - T_blackout_neutralized <= 0`, availability defaults to `100.0%`.
+* **How monitoring gaps are recorded:**
+  * **`SERVICE_RESTART` (engine downtime):** Every probe cycle updates `duration_seconds` on the endpoint's open `endpoint_events` row (`start_time + duration_seconds` marks the last completed cycle). On startup, `ephemres-engine` closes each open period at its last cycle and records a `SERVICE_RESTART` row in `monitoring_service_events` spanning from the earliest of those last cycles until the settle window after startup (`STARTUP_SETTLE_SECONDS = 150 s`). Stops, crashes, reboots, and upgrades are all covered without relying on graceful shutdown hooks. If the engine restarts again before settling, the open gap extends continuously across the crash loop/reboots; endpoints paused more than 5 minutes before the outage do not extend the gap. An endpoint returning in the same state preserves its "In state since" timestamp.
+  * **`DATABASE_DISCONNECT` (database outages):** During a PostgreSQL outage, the engine buffers up to `240` cycles (~4 hours) per endpoint in memory and replays them upon reconnection. If an outage exceeds 240 cycles and older buffered cycles are dropped, the lost span is recorded as a `DATABASE_DISCONNECT` gap row and neutralized identically.
+  * *(Historical periods recorded prior to `v3.3.5` contain no `SERVICE_RESTART` gap rows and retain their originally recorded durations.)*
+* **Passive / Unmonitored Endpoint Exclusion & Fleet SLA:** Endpoints with `monitoring_enabled = false` (such as passive `FLOW_EXPORTER` routers or paused devices) are excluded from Fleet SLA averages, report uptime durations, and executive PDF SLA summaries so non-pingable devices never artificially inflate or penalize fleet availability. Fleet SLA (`GET /reports/fleet-summary` and PDF reports) is the unweighted arithmetic mean of per-endpoint availability percentages across all monitored (`monitoring_enabled = true`) endpoints.
 
-This formula applies identically to the Reports page, PDF compliance documents, and the 24-hour uptime on the endpoint list and detail views (`endpoints.py`), ensuring complete mathematical parity across the UI.
+This formula applies identically to the Reports page, PDF compliance documents, and the 24-hour uptime on the endpoint list and detail views, ensuring complete mathematical parity across the UI.

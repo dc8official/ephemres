@@ -36,20 +36,20 @@ use:
 
 - **Blumenthal** (draft-blumenthal-aes-usm-04): `Kul' = Kul || H(Kul)`, then hash the growing key
   again until long enough, and take the first 24 or 32 octets. net-snmp calls this `AES-192` /
-  `AES-256`. FortiGate calls it `aes256`. The draft's own worked example disagrees with its
-  formula on the number of rounds, so test vectors from net-snmp are needed before implementing.
+  `AES-256`. FortiGate calls it `aes256`. Because the draft's worked example disagrees with its
+  formula on round count, `monitoring/snmp/usm.py` implements and verifies Blumenthal key
+  localization against the Appendix A.1 / net-snmp test vectors.
 - **Reeder** (draft-reeder-snmpv3-usm-3desede-00, written for 3DES): run the whole
   password-to-key algorithm again, with the previous localised key as the password and the same
   engine ID, and concatenate. Cisco uses this for AES-192/256 (3rd; Cisco only says its method is
   "Cisco-specific"), and so do HPE Aruba AOS-S (3rd) and FortiGate `aes256cisco` (doc). net-snmp
   calls it `AES-256-C`.
 
-So a poller that wants AES-256 on any device must offer **both**, as two privacy choices. The
-same Reeder method is what 3DES needs (Junos, older Cisco).
+Accordingly, `ephemres-snmpd` and the survey offer **both** methods as separate privacy choices (`aes192`/`aes256` and `aes192c`/`aes256c`). The same Reeder method is used for 3DES (`3des`).
 
 ## 2. What each family answers
 
-| Family | 64-bit counters (ifHC*) | Neighbours | Notes |
+| Family | 64-bit counters (ifHC*) | Neighbors | Notes |
 | :--- | :--- | :--- | :--- |
 | Cisco IOS / IOS XE | yes (lab) | LLDP-MIB with management addresses, CDP (lab) | `ifAlias` is the interface description (lab) |
 | Cisco NX-OS | not checked (no source found) | CDP; LLDP-MIB not confirmed in the lists found | Check the platform's MIB support list |
@@ -57,20 +57,18 @@ same Reeder method is what 3DES needs (Junos, older Cisco).
 | Juniper Junos | yes | LLDP-MIB (doc), object list per platform | |
 | Aruba AOS-CX | not confirmed in docs | LLDP-MIB (3rd) | |
 | Cumulus Linux | yes, but older releases need `-y` removed from `SNMPDOPTS` (doc, 4.4) | LLDP-MIB only if `lldpd` runs with `-x` (AgentX) (doc) | Not every MIB file is installed by default (doc) |
-| Ubiquiti UniFi switches | yes (3rd) | LLDP-MIB (3rd: LibreNMS reads neighbours) | Gen-2 switches answer more than gen-1 (3rd). SNMP traps not available (doc) |
+| Ubiquiti UniFi switches | yes (3rd) | LLDP-MIB (3rd: LibreNMS reads neighbors) | Gen-2 switches answer more than gen-1 (3rd). SNMP traps not available (doc) |
 | Sophos Firewall | 32 and 64-bit claimed (3rd); one community walk showed only 32-bit | not documented | Interfaces appear as `Port1`, `Port2`... (3rd) |
 | Fortinet FortiGate | not confirmed in docs | not documented | Fortinet says MIB-II protocol statistics do not capture all traffic; its own MIB is "more accurate" (doc) |
 | Palo Alto PAN-OS | not confirmed in docs | not documented | |
 | MikroTik RouterOS | yes (lab) | LLDP-MIB **without management addresses**; no CDP MIB (lab) | `hrSystemUptime` answers (lab) |
 
 **LLDP-V2-MIB.** IEEE 802.1AB-2009 defines a second LLDP MIB at `1.3.111.2.802.1.1.13`. Some
-vendors run the 2009 protocol but keep exposing the 2005 MIB (`1.0.8802.1.1.2`, doc: H3C). No
-source showed a vendor offering only V2, but a poller for any device should try V2 when V1 is
-empty.
+vendors run the 2009 protocol while continuing to expose the 2005 MIB (`1.0.8802.1.1.2`, doc: H3C). `ephemres-snmpd` and the survey query `LLDP-MIB` first and fall back to `LLDP-V2-MIB` when `LLDP-MIB` returns empty.
 
 ## 3. How families behave when polled
 
-| Behaviour | Seen on | Source |
+| Behavior | Seen on | Source |
 | :--- | :--- | :--- |
 | Silence (no answer at all) for an OID or table the device does not support | Meraki MS and MR; RouterOS for `lldpRemManAddrTable` in a multi-column request | doc, lab |
 | Silence for every v3 mistake (unknown user, wrong password, wrong protocol) | RouterOS | lab |
@@ -87,49 +85,44 @@ empty.
 
 `ephemres-snmpd` is built around capability discovery rather than vendor-specific assumptions:
 
-1. **Credentials hold every combination the table in section 1 needs:**
-   - Version: v2c, or v3 at any of the three levels (noAuthNoPriv, authNoPriv, authPriv).
-   - Authentication: MD5, SHA, SHA-224/256/384/512.
-   - Privacy: DES, 3DES, AES-128, AES-192, AES-256 and "AES-192/256 (Cisco)".
-   - Separate authentication and privacy passwords, with "same as authentication" as an
+1. **Credentials hold every combination the table in [§1](#1-snmpv3-security-each-family-offers) needs:**
+   - Version: `2c`, or `3` at any of the three levels (`noAuthNoPriv`, `authNoPriv`, `authPriv`).
+   - Authentication: `md5`, `sha`, `sha224`, `sha256`, `sha384`, `sha512`.
+   - Privacy: `des`, `3des`, `aes` / `aes128`, `aes192`, `aes256`, `aes192c`, `aes256c`.
+   - Separate authentication and privacy passwords, with "same as authentication" (`priv_same`) as an
      explicit choice (Meraki and UniFi use one).
-   - Optional context name, port and timeout.
+   - Optional context name, port, timeout (`500–10,000 ms`), and retries (`0–3`).
 
-   authNoPriv is a normal choice, not an error. The form never assumes a vendor.
+   `authNoPriv` is a normal choice, not an error. The form never assumes a vendor.
 2. **Vendor-neutral by default.** Logic depends on what the device answers, never on its
-   sysObjectID. The enterprise number in sysObjectID (Cisco 9, Juniper 2636, MikroTik 14988,
-   Fortinet 12356, Palo Alto 25461, Ubiquiti 41112, HP 11, Aruba 14823, Meraki 29671,
-   Cumulus 40310, Sophos 2604) is shown to the user and may pick a setup hint, nothing more.
-3. **A per-device capability profile, learned and remembered.** The first contact runs what the
-   survey does now and stores:
+   `sysObjectID`. The enterprise number in `sysObjectID` (Cisco `9`, Juniper `2636`, MikroTik `14988`,
+   Fortinet `12356`, Palo Alto `25461`, Ubiquiti `41112`, HP `11`, Aruba `14823`, Meraki `29671`,
+   Cumulus `40310`, Sophos `2604`, HPE Aruba `47196`) is shown to the user strictly for display and identification.
+3. **A per-device capability profile, learned and remembered.** On first contact, `ephemres-snmpd` runs a full device probe (the same reads as `monitoring/snmp/survey.py`) and stores:
    - which groups answered (system, IF-MIB, ifXTable, IP-MIB, LLDP-MIB or LLDP-V2-MIB, CDP);
    - whether 64-bit counters exist;
    - the columns that must be walked alone;
    - whether GETBULK works and the max-repetitions that worked;
-   - the reply time.
+   - the reply time (`average_reply_ms`).
 
    Regular polls ask only for what the profile says works, so a device that drops a column
    costs the timeout once, not on every poll. The profile is refreshed after a reboot, when a
    poll starts failing, and once a day.
 4. **Silence is normal, not proof the device is down.** The device is down only when the
    system group stops answering. A missing column or table is a capability, recorded in the
-   profile. v3 silence after a successful engine discovery is reported as "credentials do
-   not match".
+   profile. SNMPv3 silence after a successful engine discovery records `no_reply` with a `last_error` diagnostic explaining that the username, protocols, or passwords probably do not match.
 5. **Interfaces are known by name as well as number.** Keep `ifIndex` and `ifName`/`ifDescr`
-   together. After a reboot (sysUpTime or engine boots going back), re-read the interface
+   together. After a reboot (`sysUpTime` or engine boots going back), re-read the interface
    table and re-match by name before using any counter. Manual names and speeds in
    `flow_interface_aliases` stay and win over SNMP.
 6. **Counters:**
    - Use 64-bit counters wherever they exist.
-   - Accept 32-bit counters only when the poll interval is shorter than their wrap time at
-     the link's speed.
-   - Drop a delta when a counter goes backwards, when the device rebooted, or when
-     `ifCounterDiscontinuityTime` changed.
-   - Some devices refresh counters only every 5 to 30 s, so the poll interval is 60 s or
-     more and rates are averaged over at least one interval. No per-second graphs from SNMP.
-7. **Neighbours from any source, matched carefully:**
+   - Accept 32-bit counters when 64-bit counters are unavailable, handling a single 32-bit rollover (`+ 2^32`) when a counter goes backwards, and dropping the delta if the implied rate exceeds `1.5×` the link speed.
+   - Drop any delta when 64-bit counters go backwards, when the device rebooted, when `ifCounterDiscontinuityTime` changed, or when the interval spans more than 3 poll cycles.
+   - Poll intervals are selectable at `30`, `60`, `120`, or `300 s` (default `60 s`); because some devices refresh counters only every 5 to 30 s, `60 s` or longer is recommended for slow-refresh platforms. No per-second graphs from SNMP.
+7. **Neighbors from any source, matched carefully:**
    - Sources: LLDP-MIB, then LLDP-V2-MIB, then CDP.
-   - Match a neighbour to a known endpoint by, in order:
+   - Match a neighbor to a known endpoint by, in order:
      1. any of its management addresses;
      2. its chassis MAC against the `ifPhysAddress` of known devices;
      3. its system name.
@@ -140,11 +133,11 @@ empty.
 8. **Gentle on devices:**
    - One request at a time per device.
    - GETBULK with adaptive max-repetitions, falling back to GETNEXT.
-   - Default timeout of a few seconds with one retry; a profile can raise it for slow devices.
+   - Default `2,000 ms` timeout with `1` retry; configurable per credential set (`500–10,000 ms`, `0–3` retries) for slow devices.
    - Never more than one full walk per device per interval.
-9. **Setup help per family, not per-family code.** The SNMP guide documents where each family
+9. **Setup help per family, not per-family code.** The [SNMP guide](../snmp-guide.md) documents where each family
    enables SNMP, binds it to a management VRF and allow-lists the poller, since most "no reply"
-   cases are device-side configuration (section 3).
+   cases are device-side configuration ([§3](#3-how-families-behave-when-polled)).
 
 ## 5. Implementation Status & Verification Notes
 

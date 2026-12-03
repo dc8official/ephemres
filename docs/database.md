@@ -24,12 +24,15 @@ erDiagram
     endpoints ||--o{ snmp_interfaces : "stores polled interface inventory"
     endpoints ||--o{ snmp_interface_events : "records link and reboot events"
     endpoints ||--o{ snmp_interface_minute_rollups : "records SNMP traffic (Hypertable)"
-    endpoints ||--o{ snmp_neighbours : "tracks LLDP/CDP neighbours"
+    endpoints ||--o{ snmp_neighbours : "tracks LLDP/CDP neighbors"
     alert_channels ||--o{ alert_delivery_logs : "records dispatch audit"
     users ||--o{ user_sessions : "maintains active sessions"
     users ||--o{ ended_sessions : "remembers why sessions ended"
     users ||--o{ audit_logs : "records admin actions"
+    roles ||--o{ users : "assigns role"
 ```
+
+Standalone operational tables: `app_settings` (global runtime settings), `auth_login_failures` (per-`IP:username` brute-force lockout counters), `monitoring_service_events` (engine downtime `SERVICE_RESTART` and `DATABASE_DISCONNECT` neutralization spans).
 
 ---
 
@@ -43,17 +46,18 @@ Stores network monitoring targets, IP addresses, operational flags, and multi-IP
 * `device_type` (`VARCHAR(100)`, Not Null: `ROUTER`, `SWITCH`, `SERVER`, `GATEWAY`, `ENDPOINT`, etc.)
 * `device_role` (`VARCHAR(30)`, Default: `'ACTIVE_HOST'`, Not Null) — Monitoring/flow role, enforced by check constraint `ck_endpoints_device_role`: `ACTIVE_HOST` (ICMP-monitored host), `FLOW_EXPORTER` (passive flow exporter, not pinged), `HYBRID_GATEWAY` (monitored and exporting flows), `L2_SWITCH`. Cross-version restores map legacy names (`STANDARD`, `ROOT_GATEWAY`, `AGGREGATION`, `EDGE_ROUTER`, `CORE_SWITCH`, `ACCESS`, …) onto these four.
 * `site` (`VARCHAR(255)`, Nullable; Migration `0023`) — Site, e.g. "Abuja". Free text, matched ignoring case (index on `lower(site)`).
-* `location` (`VARCHAR(255)`, Nullable) — Location within the site, e.g. "Building A" (index on `lower(location)` from `0023`). Before v3.3.6 the only place field, so older installs keep their free text here.
+* `location` (`VARCHAR(255)`, Nullable) — Location within the site, e.g. "Building A" (index on `lower(location)` from `0023`; legacy installs preserve prior location text here).
 * `tags` (`TEXT[]`, Default: `'{}'`, Not Null; Migration `0023`) — Lower-case labels, at most 20, without commas, quotes, backslashes or braces (so the array's text form survives a backup). GIN index `ix_endpoints_tags` serves "has any of these tags" (`&&`). The shared filter (`services/endpoint_filter.py`) reads all three.
 * `description` (`TEXT`, Nullable)
 * `monitoring_enabled` (`BOOLEAN`, Default: `true`, Not Null)
-* `endpoint_status` (`VARCHAR(20)`, Default: `'ACTIVE'`, Not Null)
+* `endpoint_status` (`VARCHAR(20)`, Not Null; ORM default `'ACTIVE'`; enforced by `ck_endpoints_status`: `'ACTIVE'`, `'DISABLED'`, `'DELETED'`)
 * `allow_incident_trace` (`BOOLEAN`, Default: `true`, Not Null)
 * `allow_topology_discovery` (`BOOLEAN`, Default: `true`, Not Null)
 * `enable_rca` (`BOOLEAN`, Default: `true`, Not Null)
 * `enable_scheduled_discovery` (`BOOLEAN`, Default: `true`, Not Null)
 * `is_l2_segment` (`BOOLEAN`, Default: `false`, Not Null)
 * `manual_parent_id` (`UUID`, Foreign Key to `endpoints.id` `ON DELETE SET NULL`, Nullable)
+* `snmp_credential_id` (`UUID`, Foreign Key to `snmp_credentials.id` `ON DELETE SET NULL`, Nullable, Indexed; Migration `0026`)
 * `created_by` (`UUID`, Foreign Key to `users.id`, Nullable)
 * `created_at` / `updated_at` (`TIMESTAMPTZ`, Default: `now()`, Not Null) and `deleted_at` (`TIMESTAMPTZ`, Nullable; soft delete)
 * `flow_exporter_ips` (`INET[]`, Default: `'{}'::inet[]`, Not Null) — Secondary exporter IP addresses aliased to this endpoint. Indexed via GIN index `idx_endpoints_flow_exporter_ips` for high-speed array containment queries (`flow_exporter_ips @> ARRAY['192.168.1.1'::inet]`).
@@ -79,23 +83,23 @@ Track forwarding paths observed in NetFlow/IPFIX records to and from monitored e
   - `next_hop` (`INET`, Nullable) — Forwarding next-hop router IP (`NULL` when `0.0.0.0`/`::` or not exported).
   - `first_seen` / `last_seen` (`TIMESTAMPTZ`, Not Null)
   - `bytes` (`BIGINT`, Not Null) and `flow_count` (`BIGINT`, Not Null)
-  - Indexed via unique expression index `uq_flow_path_observations_key` on `(exporter_id, endpoint_id, direction, in_if, out_if, COALESCE(next_hop, '0.0.0.0'::inet))`. Pruned after 30 days of inactivity.
+  - Indexed via unique expression index `uq_flow_path_observations` on `(exporter_id, endpoint_id, direction, in_if, out_if, COALESCE(next_hop, '0.0.0.0'::inet))` and `idx_flow_path_observations_endpoint` on `(endpoint_id, last_seen DESC)`. Pruned after 30 days of inactivity.
 * **`flow_route_changes`**:
-  - Records sustained dominant path shifts (`detected_at`, `exporter_id`, `endpoint_id`, `direction`, `old_out_if`, `old_next_hop`, `new_out_if`, `new_next_hop`, `sample_minutes`). Retained for 90 days.
+  - Records sustained dominant path shifts (`id` `UUID` Primary Key, `detected_at`, `exporter_id`, `endpoint_id`, `direction`, `old_out_if`, `old_next_hop`, `new_out_if`, `new_next_hop`). Indexed on `(endpoint_id, detected_at DESC)`; retained for 90 days.
 * **`endpoint_rca_incidents.flow_evidence`** (`JSONB`, Nullable):
   - Stores flow path and route-change evidence alongside RCA incidents (`paths`, `route_changes`, `traffic_after_failure`, `summary`).
 
 ### `endpoint_events` (TimescaleDB Hypertable)
 Stores state periods: one row per confirmed state, extended while the state persists (`end_time`, `duration_seconds`, `monitoring_cycle_count`) and closed when the state changes.
-* `id` (`UUID`, Default: `gen_random_uuid()`, Not Null)
+* `id` (`UUID`, Default: `gen_random_uuid()`, Composite Primary Key, Not Null)
 * `endpoint_id` (`UUID`, Foreign Key to `endpoints.id`, Not Null)
 * `operational_state` (`VARCHAR(20)`, Not Null: `UP`, `DOWN`)
 * `detailed_state` (`VARCHAR(30)`, Not Null: `UP`, `UP-UNSTABLE`, `DOWN-UNSTABLE`, `DOWN`)
-* `success_count` / `failed_count` (`SMALLINT`, Not Null) — Replies received / probes lost over the period so far.
+* `success_count` / `failed_count` (`INTEGER`, Not Null; widened from `SMALLINT` in Migration `0011`) — Replies received / probes lost over the period so far.
 * `health_score` (`NUMERIC(5, 2)`, Not Null) — While the period is open, the latest cycle's (the dashboard's current value); once closed, the whole period's: `success_count / total × 100`.
 * `avg_rtt_ms` (`NUMERIC(10, 2)`, Nullable) — Mean RTT of received replies: the latest cycle's while open, the period's (from `endpoint_probe_samples`) once closed. Periods closed before v3.3.5 kept their last cycle's values; see `deploy/repair-audit-history.sh`.
 * `is_split_event` (`BOOLEAN`, Default: `false`, Not Null) — Row created by splitting a long-running period (e.g. at the 24-hour rollover).
-* `start_time` (`TIMESTAMPTZ`, Primary Key, Partition Key, Not Null)
+* `start_time` (`TIMESTAMPTZ`, Composite Primary Key, Partition Key, Not Null)
 * `state_since` (`TIMESTAMPTZ`, Nullable, Migration `0019`) — Start of the unbroken state when this row continues it after a 24-hour split or an engine restart; `NULL` when the row starts the state. "In state since" is `COALESCE(state_since, start_time)` of the latest row.
 * `end_time` (`TIMESTAMPTZ`, Nullable — `NULL` while the period is open)
 * `duration_seconds` (`BIGINT`, Nullable)
@@ -116,7 +120,7 @@ Stores 1-minute aggregated passive flow metrics ingested via NetFlow v5, NetFlow
 * `packets` (`BIGINT`, Default: 0, Not Null) — Total packets transferred.
 * `flow_count` (`INTEGER`, Default: 1, Not Null) — Number of discrete flow records aggregated into this rollup.
 * `tcp_flags` (`SMALLINT`, Default: 0, Not Null) — Bitwise OR of the TCP flags seen across the aggregated flows (migration `0013`).
-* `tos` (`SMALLINT`, Default: 0, Not Null) — Highest IP ToS/DSCP byte seen (migration `0013`). Migration `0013` also tries to add both columns to `flow_hourly_rollups` and `flow_daily_rollups`, but on TimescaleDB those are continuous aggregates (see §5), which cannot be altered this way, so the columns exist there only on installs without TimescaleDB.
+* `tos` (`SMALLINT`, Default: 0, Not Null) — Highest IP ToS/DSCP byte seen (migration `0013`). Both `tcp_flags` and `tos` exist only on `flow_minute_rollups` and `flow_conversation_hourly_rollups` (`flow_hourly_rollups` and `flow_daily_rollups` are continuous aggregates on TimescaleDB and SQL views on plain PostgreSQL, so migration `0013`'s `ALTER TABLE` blocks on them are no-ops).
 * *Indexes*:
   - `idx_flow_minute_src_dst_endpoint` (`bucket`, `src_endpoint_id`, `dst_endpoint_id`)
   - `idx_flow_minute_exporter_bucket` (`exporter_id`, `bucket`)
@@ -131,8 +135,10 @@ Stores 1-minute directional ingress and egress interface-level traffic metrics i
 * `out_bytes` (`BIGINT`, Default: 0, Not Null) — Directional egress byte counter.
 * `out_packets` (`BIGINT`, Default: 0, Not Null) — Directional egress packet counter.
 * `flow_count` (`INTEGER`, Default: 0, Not Null) — Number of discrete flow records evaluated for this interface.
-* *Indexes & Policies*:
+* *Constraints, Indexes & Policies*:
   - Primary key: `(bucket, exporter_id, interface_idx)`
+  - Check constraints: `ck_flow_if_idx_positive` (`interface_idx > 0`), `ck_flow_if_in_bytes_pos` (`in_bytes >= 0`), `ck_flow_if_out_bytes_pos` (`out_bytes >= 0`)
+  - Indexes: `idx_flow_if_rollups_exp_bucket` (`exporter_id`, `bucket`), `idx_flow_if_rollups_exp_if_bucket` (`exporter_id`, `interface_idx`, `bucket DESC`)
   - Daily chunk interval with 7-day retention policy (migration `0012`).
   - No columnar compression policy is configured on this table.
 
@@ -165,15 +171,15 @@ Audit log of all outbound dispatch attempts.
 ### `endpoint_baseline_routes` — current and normal path (Migration `0024`, v3.3.6)
 One row per endpoint (`endpoint_id` primary key). `hops` / `total_hops` / `updated_at` keep their columns and now mean the **current** path and when it was last traced; `services/route_paths.py` owns all of them.
 * `current_since` (`TIMESTAMPTZ`, Not Null) — When the current path was confirmed.
-* `normal_hops` (`JSONB`), `normal_since` (`TIMESTAMPTZ`), `normal_pinned` (`BOOLEAN`, Default `false`) — The normal path. It becomes the current path after 24 hours as current unless pinned. Backfilled from the current path on upgrade and on restore of an older backup.
+* `normal_hops` (`JSONB`), `normal_since` (`TIMESTAMPTZ`), `normal_pinned` (`BOOLEAN`, Default `false`) — The normal path. The current path is promoted to `normal_hops` after holding for 24 hours unless `normal_pinned` is `true`. Backfilled from the current path on upgrade and on restore of an older backup.
 * `pending_hops` (`JSONB`), `pending_at` (`TIMESTAMPTZ`) — A different path seen once, waiting for a second trace at least 2 minutes later.
 * `recent_changes` (`TIMESTAMPTZ[]`), `flapping_since`, `last_logged_at` (`TIMESTAMPTZ`) — Changes in the last hour (4 or more: flapping) and the 15-minute log limit. Transient: not restored.
 
 ### `endpoint_route_changes` (Migration `0024`)
 The route-change log: `id` (`UUID`), `endpoint_id` (FK `endpoints.id` `ON DELETE CASCADE`), `changed_at` (`TIMESTAMPTZ`), `kind` (`path_changed`, `back_to_normal`, `became_normal`, `made_normal`, `pinned`, `unpinned`, `flapping`), `trigger` (`added`, `manual`, `scheduled`, `recovery`, `route_hint`, `transit`, `ttl`, `confirm`), `from_hops` / `to_hops` (`JSONB`), `first_diff_hop` (`INTEGER`), `detail` (`TEXT`). Index on `(endpoint_id, changed_at DESC)`. Pruned after 90 days; backed up and restored.
 
-### SNMP poller tables (Migration `0026`, v3.3.6)
-Written by ephemres-snmpd (`monitoring/snmp/poller.py`), read by `/snmp` and `services/snmp_inventory.py`.
+### SNMP poller tables (Migration `0026`)
+Written by `ephemres-snmpd` (`monitoring/snmp/poller.py`), read by `/api/v1/snmp/*` and `services/snmp_inventory.py`.
 - **`snmp_credentials`.** Shared credential sets. Backed up and restored, with secrets
   re-encrypted like alert channels; a set whose secrets cannot be decrypted is restored empty.
   - `id` (`UUID`), `name` (`VARCHAR(64)`, unique).
@@ -184,19 +190,17 @@ Written by ephemres-snmpd (`monitoring/snmp/poller.py`), read by `/snmp` and `se
   - `created_at`, `updated_at`.
 - **`endpoints.snmp_credential_id`** (`UUID`, FK `ON DELETE SET NULL`, indexed). The set an
   endpoint is polled with; NULL means no SNMP. Backed up.
-- **`snmp_device_state`.** One row per polled endpoint. Transient: re-learned after a restore.
+- **`snmp_device_state`.** One row per polled endpoint (`endpoint_id` `UUID`, Primary Key, Foreign Key to `endpoints.id` `ON DELETE CASCADE`). Transient: re-learned after a restore.
   - `status` (`pending`, `ok`, `partial`, `no_reply`, `auth_failed`, `error`), `last_error`.
   - `last_poll_at`, `last_ok_at`, `last_probe_at`, `probe_requested_at`, `last_reboot_at`,
-    `inventory_at`.
+    `inventory_at`, `updated_at` (`TIMESTAMPTZ`).
   - The clocks used to spot a reboot (`sys_uptime`, `engine_boots`, `if_table_last_change`).
   - `profile` (`JSONB`, the device profile from `monitoring/snmp/profile.py`).
 - **`snmp_interfaces`.** The device's interfaces, primary key `(endpoint_id, if_index)`.
   Transient. Typed names and speeds in `flow_interface_aliases` win over these.
   - `if_name`, `if_descr`, `if_alias`, `if_type`, `speed_mbps`, `mac`.
-  - `admin_status`, `oper_status`, `last_change`, `hc_counters`.
-- **`snmp_interface_events`.** `id`, `endpoint_id`, `if_index`, `if_name`, `at`, `kind` (`up`,
-  `down`, `added`, `removed`, `renumbered`, `reboot`), `detail`. Indexed on
-  `(endpoint_id, at DESC)`; kept 90 days. Transient.
+  - `admin_status`, `oper_status`, `last_change`, `hc_counters`, `updated_at` (`TIMESTAMPTZ`).
+- **`snmp_interface_events`.** `id` (`BIGSERIAL`, Primary Key), `endpoint_id` (`UUID`, Foreign Key to `endpoints.id` `ON DELETE CASCADE`), `if_index` (`INTEGER`), `if_name` (`VARCHAR(255)`), `at` (`TIMESTAMPTZ`), `kind` (`VARCHAR(16)`: `up`, `down`, `added`, `removed`, `renumbered`, `reboot`), `detail` (`TEXT`), `handled_at` (`TIMESTAMPTZ`). Indexed on `(endpoint_id, at DESC)`; kept 90 days. Transient.
 
 ### `snmp_interface_minute_rollups` and `snmp_interface_hourly_rollups` (Migration `0027`, v3.3.6)
 Interface traffic from SNMP counters, written by ephemres-snmpd and read together with the flow
@@ -210,7 +214,7 @@ interface tables through `services/interface_traffic.py` (an SNMP row wins for i
   - Rows exist only for minutes with something in them.
   - Built from counter deltas, which are dropped across a reset (`ifCounterDiscontinuityTime`,
     64-bit counter going back, reboot), after a gap of more than three poll intervals, or
-    above 1.5 x the link speed.
+    above 1.5× the link speed.
   - A delta is shared across the minutes it spans.
 - **`snmp_interface_hourly_rollups`.** Real-time continuous aggregate (a plain view without
   TimescaleDB). Kept 365 days, refreshed hourly over the last 6 days.
@@ -220,9 +224,9 @@ interface tables through `services/interface_traffic.py` (an SNMP row wins for i
   discontinuity, 64-bit, values]`, so a restart of snmpd carries on with deltas.
 
 ### `snmp_neighbours` and Device Inventory Columns (Migration `0028`, v3.3.6)
-- **`snmp_neighbours`.** LLDP / LLDP-V2 / CDP neighbours per polled endpoint. Transient:
+- **`snmp_neighbours`.** LLDP / LLDP-V2 / CDP neighbors per polled endpoint. Transient:
   re-read with each inventory, and rows not reported again are deleted.
-  - `endpoint_id` (FK cascade), `nkey` (identifies a neighbour across reads; unique with the
+  - `endpoint_id` (FK cascade), `nkey` (identifies a neighbor across reads; unique with the
     endpoint), `protocol`.
   - `local_if_index`, `local_port`.
   - `remote_name`, `remote_chassis`, `remote_port`, `remote_port_desc`, `remote_platform`,
@@ -236,37 +240,47 @@ interface tables through `services/interface_traffic.py` (an SNMP row wins for i
   event (alert, re-trace). Claimed with `FOR UPDATE SKIP LOCKED`; partial index on unhandled
   up/down events.
 
-### `traffic_alert_state` (Migration `0025`, v3.3.6)
+### `traffic_alert_state` (Migration `0025`)
 Whether a traffic alert is open on a WAN link (`services/traffic_alerts.py`), so a change of alert-dispatcher leader neither repeats nor loses one.
 * `exporter_id` (`UUID`, FK `endpoints.id` `ON DELETE CASCADE`), `interface_idx` (`INTEGER`), `kind` (`VARCHAR(12)`, `CHECK`: `high_in`, `high_out`, `silent`) — Primary key together.
 * `active` (`BOOLEAN`, Default `false`), `since` (`TIMESTAMPTZ`) — Open, and the first minute of the spell.
 * `peak_pct` (`REAL`) — Highest utilisation in the spell, for the back-to-normal message.
 * `updated_at` (`TIMESTAMPTZ`, Default `now()`).
-* Not backed up. A restore merges and leaves the running system's rows as they are.
+* Included in raw `pg_dump` files, but skipped by `app.core.restore` (transient runtime state is not restored).
 * The settings are `app_settings` keys (`traffic_alerts_enabled`, `traffic_alert_threshold_pct`, `traffic_alert_minutes`); a link's own rule is the `alert` entry in its `endpoints.flow_interface_aliases` value.
 
-### `users` — session columns (Migration `0022`, v3.3.6)
-Each account's own session rules (`services/session_policy.py`). The other `users` columns are unchanged.
-* `session_idle_minutes` (`INTEGER`, Default: 30, Not Null, `CHECK 15–240`) — Minutes without interaction before the account's sessions end. The API allows 15, 30 or 60 for `ADMIN` and 30, 60, 120 or 240 for `VIEWER`. The upgrade sets admins to 30 and viewers to the old `session_timeout` setting (else `[security] session_timeout_minutes`, else 120), fitted down to a viewer choice. A restore of an older backup gives each account its role's default (admin 30, viewer 120).
-* `max_sessions` (`INTEGER`, Default: 2, Not Null, `CHECK 1–10`) — Concurrent sessions allowed. The upgrade and new accounts take `[security] max_active_sessions_per_user`.
+### `roles` & `users`
+Role-based access accounts and per-account session governance (`services/session_policy.py`):
+* **`roles`**: `id` (`UUID`, PK), `role_name` (`VARCHAR(30)`, Unique: `'ADMIN'`, `'VIEWER'`), `description` (`TEXT`), `created_at` (`TIMESTAMPTZ`).
+* **`users`**: `id` (`UUID`, PK), `username` (`VARCHAR(50)`, Unique, Not Null), `password_hash` (`TEXT`, `$scrypt$...`, Not Null), `role_id` (`UUID`, FK `roles.id`), `is_active` (`BOOLEAN`, Default `true`), `must_change_password` (`BOOLEAN`, Default `true`), `last_login` (`TIMESTAMPTZ`), `created_at` (`TIMESTAMPTZ`), `updated_at` (`TIMESTAMPTZ`), plus v3.3.6 session columns:
+  * `session_idle_minutes` (`INTEGER`, Default: 30, Not Null, `CHECK 15–240`) — Minutes without interaction before the account's sessions end. The API allows 15, 30 or 60 for `ADMIN` and 30, 60, 120 or 240 for `VIEWER`. Restoring an older backup assigns each account its role's default (`ADMIN` 30, `VIEWER` 120).
+  * `max_sessions` (`INTEGER`, Default: 2, Not Null, `CHECK 1–10`) — Concurrent sessions allowed. New accounts default to `[security] max_active_sessions_per_user`.
 
-### `user_sessions`
-One row per signed-in session; every API worker checks it on every request.
-* `id` (`UUID`, Primary Key), `user_id` (`UUID`, Foreign Key to `users.id` `ON DELETE CASCADE`, Indexed), `jti` (`VARCHAR(64)`, Unique) — the token's id.
-* `created_at` (`TIMESTAMPTZ`, Not Null) — Sign-in time; an admin session ends 12 hours after it.
-* `last_activity_at` (`TIMESTAMPTZ`, Default: `now()`, Not Null; Migration `0022`) — Last real interaction (`POST /auth/activity`). Ordinary requests and the live-event stream do not move it.
-* `expires_at` (`TIMESTAMPTZ`, Not Null, Indexed) — Absolute end: sign-in plus 12 hours for admin, plus 7 days for viewers (a backstop so abandoned rows are cleaned up).
-* `client_ip` (`VARCHAR(45)`, Nullable) and `user_agent` (`VARCHAR(255)`, Nullable; Migration `0022`) — Where the session signed in from, shown in the Users tab's session list. Display only.
-* Never backed up or restored. Timed-out rows are deleted at each sign-in, and each deletion is recorded in `ended_sessions`.
+### `user_sessions`, `ended_sessions` & `auth_login_failures`
+* **`user_sessions`**: One row per signed-in session; every API worker checks it on every request.
+  * `id` (`UUID`, Primary Key), `user_id` (`UUID`, Foreign Key to `users.id` `ON DELETE CASCADE`, Indexed), `jti` (`VARCHAR(64)`, Unique) — the token's id.
+  * `created_at` (`TIMESTAMPTZ`, Not Null) — Sign-in time; an admin session ends 12 hours after it.
+  * `last_activity_at` (`TIMESTAMPTZ`, Default: `now()`, Not Null; Migration `0022`) — Last real interaction (`POST /auth/activity`). Ordinary requests and the live-event stream do not move it.
+  * `expires_at` (`TIMESTAMPTZ`, Not Null, Indexed) — Absolute end: sign-in plus 12 hours for admin, plus 7 days for viewers (a backstop so abandoned rows are cleaned up).
+  * `client_ip` (`VARCHAR(45)`, Nullable) and `user_agent` (`VARCHAR(255)`, Nullable; Migration `0022`) — Where the session signed in from, shown in the Users tab's session list. Display only.
+  * Included in raw `pg_dump` files, but skipped by `app.core.restore` (transient runtime state is not restored). Timed-out rows are deleted at each sign-in, and each deletion is recorded in `ended_sessions`.
+* **`ended_sessions`** (Migration `0022`): Why a session ended, so the browser that held it can be told (`X-Session-End-Reason` on its next `401`).
+  * `jti` (`VARCHAR(64)`, Primary Key) — The ended session's token id.
+  * `user_id` (`UUID`, Foreign Key to `users.id` `ON DELETE CASCADE`, Not Null)
+  * `reason` (`VARCHAR(32)`, Not Null): `idle_timeout`, `absolute_timeout`, `signed_in_elsewhere`, `signed_out`, `password_changed`, `ended_by_admin`.
+  * `idle_minutes` (`INTEGER`, Nullable) — The timeout that applied, for `idle_timeout`.
+  * `ended_at` (`TIMESTAMPTZ`, Default: `now()`, Not Null, Indexed) — Rows older than 8 days are deleted at each sign-in, by which time the token they explain has expired.
+  * Included in raw `pg_dump` files, but skipped by `app.core.restore`.
+* **`auth_login_failures`** (Migration `0020`): Failed sign-in lockout counters shared across API workers.
+  * `lock_key` (`TEXT`, Primary Key: `"<client_ip>:<username>"`), `fail_count` (`INTEGER`, Default `0`, Not Null), `last_failure_at` (`TIMESTAMPTZ`, Not Null, Indexed via `ix_auth_login_failures_last_failure_at`), `locked_until` (`TIMESTAMPTZ`, Nullable).
+  * Included in raw `pg_dump` files, but skipped by `app.core.restore`.
 
-### `ended_sessions` (Migration `0022`)
-Why a session ended, so the browser that held it can be told (`X-Session-End-Reason` on its next `401`).
-* `jti` (`VARCHAR(64)`, Primary Key) — The ended session's token id.
-* `user_id` (`UUID`, Foreign Key to `users.id` `ON DELETE CASCADE`, Not Null)
-* `reason` (`VARCHAR(32)`, Not Null): `idle_timeout`, `absolute_timeout`, `signed_in_elsewhere`, `signed_out`, `password_changed`, `ended_by_admin`.
-* `idle_minutes` (`INTEGER`, Nullable) — The timeout that applied, for `idle_timeout`.
-* `ended_at` (`TIMESTAMPTZ`, Default: `now()`, Not Null, Indexed) — Rows older than 8 days are deleted at each sign-in, by which time the token they explain has expired.
-* Transient like `user_sessions`: never backed up or restored.
+### `app_settings`, `monitoring_service_events`, `audit_logs`, `endpoint_diagnostic_traces` & `endpoint_rca_incidents`
+* **`app_settings`**: Global key-value configuration store (`id` `UUID` PK, `setting_key` `VARCHAR(100)` Unique, `setting_value` `TEXT`, `updated_at` `TIMESTAMPTZ`).
+* **`monitoring_service_events`** (Hypertable): Records monitoring blackout neutralization spans (`id` `UUID`, `event_type` `VARCHAR(50)` with `ck_monitoring_events_type` IN `'SERVICE_RESTART'`, `'DATABASE_DISCONNECT'`, `'SERVER_REBOOT'`, `'MONITORING_UNAVAILABLE'`, `description` `TEXT`, `start_time` `TIMESTAMPTZ`, `end_time` `TIMESTAMPTZ`, `duration_seconds` `BIGINT`, `created_at` `TIMESTAMPTZ`).
+* **`audit_logs`**: Administrative action ledger (`id` `UUID` PK, `user_id` `UUID` FK `users.id`, `action` `VARCHAR(100)`, `target_type` `VARCHAR(50)`, `target_id` `UUID`, `details` `JSONB`, `created_at` `TIMESTAMPTZ`).
+* **`endpoint_diagnostic_traces`** (Migration `0003`): Historical traceroute snapshots (`id` `UUID` PK, `endpoint_id` `UUID` FK `endpoints.id` `ON DELETE CASCADE`, `timestamp` `TIMESTAMPTZ`, `trigger_reason` `VARCHAR(50)`, `trace_data` `JSONB`). Indexed on `(endpoint_id, timestamp)`.
+* **`endpoint_rca_incidents`** (Migration `0004`, `flow_evidence` in `0017`): Root-cause analysis ledger (`id` `UUID` PK, `endpoint_id` `UUID` FK `endpoints.id` `ON DELETE CASCADE`, `incident_timestamp` `TIMESTAMPTZ`, `status_at_execution` `VARCHAR(16)`, `failed_hop_number` `INTEGER`, `failed_hop_ip` `VARCHAR(45)`, `last_known_good_hop_ip` `VARCHAR(45)`, `rca_summary` `TEXT`, `baseline_snapshot` `JSONB`, `failure_trace_snapshot` `JSONB`, `flow_evidence` `JSONB`, `is_resolved` `BOOLEAN`). Indexed on `(endpoint_id)`.
 
 ---
 
@@ -277,8 +291,8 @@ To deliver real-time sub-second forensic drill-down while keeping long-term disk
 | Tier | Storage Engine | Retention | Granularity | Compression / Aggregation | Use Case |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Tier 1** | flowd's in-memory accumulator | 10 Seconds (longer only while the database is unreachable, up to `flow.buffer_memory_limit_mb`) | 1 Minute | Summed per exporter, conversation and minute before each write | Absorbs bursts between database writes; not queryable. |
-| **Tier 2** | TimescaleDB Hypertable (`flow_minute_rollups` / `flow_interface_minute_rollups`) | 90 Days / 7 Days | 1 Minute | `flow_minute_rollups`: native columnar compression after 1 day (85%+ disk savings). `flow_interface_minute_rollups`: uncompressed | Short-term forensic queries, detailed talker attribution, interface throughput. |
-| **Tier 3** | TimescaleDB Continuous Aggregate (`flow_hourly_rollups`, `flow_conversation_hourly_rollups`, `flow_interface_hourly_rollups`, `endpoint_probe_hourly`) | 30 Days / 90 Days / 365 Days | 1 Hour | Materialized Views with `materialized_only = false` and auto-refresh policies | Weekly / monthly capacity trends, 30-day interface p95/peak utilization, and long-term probe RTT/loss trends. |
+| **Tier 2** | TimescaleDB Hypertables (`flow_minute_rollups`, `flow_interface_minute_rollups`, `snmp_interface_minute_rollups`) | `flow_minute_rollups`: 90 Days; `flow_interface_minute_rollups` & `snmp_interface_minute_rollups`: 7 Days | 1 Minute | `flow_minute_rollups`: native columnar compression after 1 day (85%+ disk savings). Interface minute tables: uncompressed | Short-term forensic queries, detailed talker attribution, SNMP/flow interface throughput. |
+| **Tier 3** | TimescaleDB Continuous Aggregates (`flow_hourly_rollups`, `flow_conversation_hourly_rollups`, `flow_interface_hourly_rollups`, `snmp_interface_hourly_rollups`, `endpoint_probe_hourly`) | `flow_hourly_rollups`: 30 Days; `flow_conversation_hourly_rollups`: 90 Days; `flow_interface_hourly_rollups`, `snmp_interface_hourly_rollups` & `endpoint_probe_hourly`: 365 Days | 1 Hour | Materialized Views with `materialized_only = false` and auto-refresh policies | Weekly / monthly capacity trends, 30-day interface p95/peak utilization, and long-term probe RTT/loss trends. |
 | **Tier 4** | TimescaleDB Continuous Aggregate (`flow_daily_rollups`) | 365 Days | 1 Day | Materialized View (`materialized_only = false`) with auto-refresh policy (`start_offset: 60d`, `end_offset: 1d`) | Annual capacity planning, ISP billing auditing, executive reporting. |
 
 ### A. What each flow table keeps
@@ -311,18 +325,18 @@ The window picked in the UI decides the table. The UI only offers windows the ta
 | Combined chart, WAN edge | Interface minute tables | Interface minute tables | Interface hourly tables | same |
 | Combined chart, All flows (four directions) | `flow_minute_rollups`, counted once | same | `flow_conversation_hourly_rollups`, counted once | same |
 | Applications, QoS classes, traffic zones, top talkers, conversations, security tiles and table | `flow_minute_rollups`, counted once | `flow_conversation_hourly_rollups` for whole hours, `flow_minute_rollups` for the partial first hour, counted once | same | same |
-| Interfaces (now, average, p95, busiest minute) | Interface minute tables | Interface minute tables | Interface minute tables | Interface hourly tables (p95 over hourly averages) |
+| Interfaces (now, average, p95, busiest minute) | Interface minute tables | Interface minute tables | Interface minute tables (switches to interface hourly tables if estimated minute rows exceed 500,000) | Interface hourly tables (p95 over hourly averages) |
 
-The overview's own figures (five minutes: directions, flows, packet size, anomalies) read the last 5 minutes of `flow_minute_rollups`, counted once. Conversation rows name the routers that saw them and their first and last seen time from the same tiers (to the hour beyond 2 hours); nothing new is stored for this. The v3.3.6 Traffic page rework added no migration: the busiest minute per hour was already in the hourly interface aggregates (0016, 0027).
+The overview's own figures (five minutes: directions, flows, packet size, anomalies) read the last 5 minutes of `flow_minute_rollups`, counted once. Conversation rows name the routers that saw them and their first and last seen time from the same tiers (to the hour beyond 2 hours); nothing new is stored for this, and busiest-minute columns (`peak_in_minute_bytes`, `peak_out_minute_bytes`) come from the hourly interface aggregates (`0016`, `0027`).
 
-**Endpoint detail, Bandwidth & Flow tab:**
+**Endpoint detail, Bandwidth & Flow Telemetry tab:**
 
 | View | 1h, 6h | 24h, 7d |
 | :--- | :--- | :--- |
 | As participant: chart, applications | `flow_minute_rollups` | `flow_hourly_rollups` |
 | As participant: zones | `flow_minute_rollups` | `flow_conversation_hourly_rollups` |
 | As participant: QoS | `flow_minute_rollups` | `flow_conversation_hourly_rollups` |
-| As exporter: chart | `flow_interface_minute_rollups` | `flow_interface_hourly_rollups` |
+| As exporter: chart | Interface minute tables (`snmp_interface_minute_rollups` else `flow_interface_minute_rollups`) | Interface hourly tables (`snmp_interface_hourly_rollups` else `flow_interface_hourly_rollups`) |
 | Conversations (either perspective) | `flow_minute_rollups` (6h: as 24h) | `flow_conversation_hourly_rollups` for whole hours, `flow_minute_rollups` for the partial first hour |
 
 **PDF bandwidth report** (24 hours, 7 days, 30 days or a custom range):
@@ -334,7 +348,7 @@ The overview's own figures (five minutes: directions, flows, packet size, anomal
 
 Per-endpoint views and, since v3.3.6, every Traffic page figure built from conversations (and the PDF's) count each conversation once per bucket when several routers export it (the largest report). Interface figures are per interface, so they are not merged; the WAN links' totals count each packet once at the network edge.
 
-**API-only `1y` window:** only what the tables cover is answered. The fleet chart and applications read `flow_daily_rollups` (a full year), and interface views read `flow_interface_hourly_rollups` (a full year). QoS and zones in that response cover the last 90 days and say so (`qos_window_start`, `zones_window_start`). Top talkers, conversations and one endpoint's chart or applications answer `400` naming the longest window, because their tables keep 90 and 30 days.
+**API-only `1y` window:** only what the tables cover is answered. The fleet chart and applications read `flow_daily_rollups` (a full year), and interface views read the hourly interface tables (`snmp_interface_hourly_rollups` where polled, else `flow_interface_hourly_rollups` — a full year). QoS and zones in that response cover the last 90 days and say so (`qos_window_start`, `zones_window_start`). Top talkers, conversations and one endpoint's chart or applications answer `400` naming the longest window, because their tables keep 90 and 30 days.
 
 **PDF ranges past retention:** custom ranges can span 730 days. The report states what they leave out in a note: flow detail (conversations, QoS, anomalies, zones) covers the last 90 days, router and interface totals the last 365.
 
@@ -452,12 +466,12 @@ Pre-aggregates per-interface minute rollups into 1-hour windows while retaining 
 Refresh windows (Migrations `0018`, `0027`): each refresh policy materializes only the buckets inside its window and then moves the aggregate's watermark, below which the real-time view reads materialized data only. Hours the job scheduler misses for longer than the window (workers disabled, database down) would never be filled in, so the windows reach as far back as retention allows: `endpoint_probe_hourly` and `flow_hourly_rollups` 29 days, `flow_daily_rollups` 60 days, `flow_interface_hourly_rollups` and `snmp_interface_hourly_rollups` 6 days (their sources keep 7), `node_historical_baselines_cagg` 28 days. A refresh only recomputes missing or invalidated buckets, so a normal hourly run still processes about one hour of data.
 
 ### Hourly Conversation Continuous Aggregate (`flow_conversation_hourly_rollups` — Migration `0021`)
-One row per hour, exporter and conversation (`src_ip`, `dst_ip`, endpoint ids, `protocol`, `dst_port`) with summed `bytes`, `packets` and `flow_count`, OR-ed `tcp_flags` and the highest `tos`. It serves every view that needs addresses or ToS over more than 2 hours, which used to scan `flow_minute_rollups`. Real-time (`materialized_only = false`), no group indexes, refreshed hourly over the last 31 days and kept 90 days. History older than 31 days at migration time is not materialized. The first refresh is scheduled right after the migration and runs in the background; until it finishes, long windows stay slow and may answer `504`.
+One row per hour, exporter and conversation (`src_ip`, `dst_ip`, endpoint ids, `protocol`, `dst_port`) with summed `bytes`, `packets` and `flow_count`, OR-ed `tcp_flags` and the highest `tos`. It serves every view that needs addresses or ToS over more than 2 hours without scanning raw `flow_minute_rollups`. Real-time (`materialized_only = false`), no group indexes, refreshed hourly over the last 31 days and kept 90 days. History older than 31 days at migration time is not materialized. The first refresh is scheduled right after the migration and runs in the background; until it finishes, long windows stay slow and may answer `504`.
 
 A conversation two routers report is counted once by taking the largest report per bucket at query time. In these hourly rows that is per hour: the same as per minute when the routers report it alike, and lower when it moved between routers within the hour. Long-lived flows are bucketed at their start time, so they can reach an already materialized hour; they show up after the next hourly refresh.
 
 ### Hourly Probe Continuous Aggregate (`endpoint_probe_hourly` — Migration `0015`)
-Pre-aggregates `endpoint_probe_samples` into 1-hour buckets (`sample_count`, `sent`, `received`, `rtt_min_ms`, reply-weighted `rtt_sum_ms`/`rtt_weight`, `rtt_max_ms`, `jitter_avg_ms`), retained for 365 days (`materialized_only = false`).
+Pre-aggregates `endpoint_probe_samples` into 1-hour buckets (`bucket`, `endpoint_id`, `sample_count`, `sent`, `received`, `rtt_min_ms`, reply-weighted `rtt_avg_ms`, `rtt_max_ms`, `jitter_ms`), retained for 365 days (`materialized_only = false`).
 
 ### Historical Baseline View (`node_historical_baselines`)
 TimescaleDB continuous aggregates must group by `time_bucket()` on the partition column and cannot contain non-monotonic expressions such as `EXTRACT(dow FROM start_time)`. Migration `0009` therefore builds the 168-slot (day-of-week × hour) latency profile in two layers when TimescaleDB is available:

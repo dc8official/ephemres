@@ -23,22 +23,22 @@ Ephemres provides enterprise-grade session protection:
 The v3.3.6 dashboard provides instantaneous fleet telemetry with URL-persisted filters and severity-first sorting:
 
 ### Global Network Health KPI Strip
-* **Summary Ribbon:** Displays total monitored devices, counts of `UP`, `UNSTABLE`, `DOWN`, and **Not Monitored** (passive flow exporters or paused devices), plus the aggregate **Fleet SLA %** (computed strictly across ICMP-monitored endpoints).
+* **Summary Ribbon:** Displays total monitored devices, counts of `UP`, `UNSTABLE`, `DOWN`, and **No status** (passive flow exporters or paused devices), plus the aggregate **Mean uptime (24h)** (computed strictly across ICMP-monitored endpoints).
 * **Interactive Filter Pills:** Clicking any state tile filters the endpoint list and updates the URL query parameters so filtered views can be bookmarked or shared.
 
 ### Sites, Locations, Tags and the Filter Bar (v3.3.6)
-* **On each endpoint:** an optional **Site** (e.g. "Abuja"), **Location** within it (e.g. "Building A") and any number of **Tags** (e.g. "mpls router"), all with autocomplete from values already in use. Locations offered are those already used in the chosen site. Typing "abuja" where "Abuja" exists stores "Abuja", so case never splits one site in two. Tags are stored in lower case and can't contain commas, quotes, backslashes or braces. Endpoints from before v3.3.6 keep their old location text as the Location, with no Site yet.
-* **Filter bar:** the same bar on the Dashboard, Topology Map and Reports pages: search, Site, Location, Tags and Type. Within one field any value matches (tags "mpls" and "core" show endpoints with either); across fields all must match (Site Abuja and tag "mpls" shows only Abuja's mpls endpoints). The filter lives in the page URL, so a filtered view can be bookmarked or shared, and the header links carry it to the other pages.
+* **On each endpoint:** an optional **Site** (e.g. "Abuja"), **Location** within it (e.g. "Building A") and any number of **Tags** (e.g. "mpls router"), all with autocomplete from values already in use. Locations offered are those already used in the chosen site. Typing "abuja" where "Abuja" exists stores "Abuja", so case never splits one site in two. Tags are stored in lower case and can't contain commas, quotes, backslashes or braces. Endpoints created prior to v3.3.6 retain their previous location text as **Location** until assigned to a **Site**.
+* **Filter bar:** shared across **Dashboard**, **Topology Map**, and **Reports & SLA**: search, Site, Location, Tags, and Type (Traffic Analytics keeps its own filter bar). Within one field any value matches (tags `mpls` and `core` show endpoints with either); across fields all must match (Site `Abuja` and tag `mpls` shows only Abuja's `mpls` endpoints). The filter lives in the page URL, so filtered views can be bookmarked or shared, and top navigation links carry active filter parameters between Dashboard, Topology Map, and Reports & SLA.
 * **Tiles under a filter:** the KPI tiles count only the endpoints in the filter, and each tile's small line gives the figure for the whole fleet ("of 7 in all sites"). The tiles still filter by state on top of it.
 * **Bulk assign (admins):** tick endpoints in the table or cards (or **Select all N matching** the filter), then use **Set site**, **Set location**, **Add tag** or **Remove tag** in the bar that appears. To put old endpoints under a site, filter on their old location text, select all, and set the site. An empty site or location clears it.
 * **Renaming:** **Admin Settings → Organization → Sites, locations and tags** renames a value on every endpoint that has it. To merge two spellings, rename the wrong one to the right one. A location can be renamed within one site only.
 
 ### Dual View Switcher
 * **Visual Card Grid:** Rich visual cards showcasing live status badges, latency indicators, packet loss, and quick diagnostic links, sorted by severity by default (`DOWN` first).
-* **Dense Sortable Data Table:** High-density tabular view displaying Hostname, IP, Detailed Operational State, Average/p95 Latency, 24h RTT Sparkline, Packet Loss %, In-State-Since duration, and 24h SLA Uptime %.
+* **Dense Sortable Data Table:** High-density tabular view displaying `Hostname`, `IP Address`, `Device Type`, `State`, `Latency 24h · p95`, `Loss 24h`, `RTT trend`, `24h Uptime`, `In state since`, and `Actions`.
 
 ### Real-Time Telemetry Stream
-* Connected directly to Server-Sent Events (SSE). An indicator badge in the header confirms connection status.
+* Connected directly to Server-Sent Events (SSE). A status pill (`Live SSE` / `Reconnecting...`) in the **Dashboard** and **Topology Map** toolbars confirms connection status.
 
 ---
 
@@ -47,14 +47,14 @@ The v3.3.6 dashboard provides instantaneous fleet telemetry with URL-persisted f
 Visualizes the parent-child network hierarchy with crossing-free routing and NetFlow link verification:
 
 ### Features & Controls
-* **Layout Switcher & Actions Menu:** Toggle between **Vertical View (Top-to-Bottom)** and **Horizontal View (Left-to-Right)**, fit the graph to the viewport, refresh, or open the Admin actions menu (**Discover All Routes**, **Rebuild Graph**).
+* **Layout Switcher & Actions Menu:** Toggle between **Vertical** (Top-to-Bottom) and **Horizontal** (Left-to-Right), fit the graph to the viewport, refresh, or open the Admin actions menu (**Discover fleet routes**, **Rebuild hierarchy**).
 * **NetFlow Link Verification:** Links traversed by flow-exporting routers are checked every 5 minutes against live traffic next hops:
   - **Confirmed by traffic:** Solid link indicating flow next-hop matches the traceroute hop.
   - **Traffic takes another path (`differs`):** Highlighted link when flows leave for a different next hop than the baseline traceroute.
   - **Inferred from flow data (`inferred`):** Names anonymous `* * *` traceroute hops using the router's exported next-hop address.
 * **Frozen-Physics Real-Time Recoloring:** State changes update node colors in real time via SSE without recalculating coordinates or causing canvas movement.
 * **Collapsible Legend:** Displays live counts of node states and link verification styles.
-* **Failover view (v3.3.6):** an endpoint whose route is not its normal one is labelled **⤳ alternate path since …**; the part of its normal path not in use is drawn faded and dashed. The map redraws on every API worker as routes change.
+* **Failover view (v3.3.6):** an endpoint whose route is not its normal one is labeled **⤳ alternate path since …**; the part of its normal path not in use is drawn faded and dashed. The map redraws on every API worker as routes change.
 * **Filter (v3.3.6):** with the filter bar set, the map shows the matching endpoints and the path from Ephemres to them; everything else is hidden. **Path devices outside the filter** chooses how the other devices on those paths look: **Dim** shows them faded; **Hide** leaves out endpoints that don't match and joins the path over them with a dashed line, keeping the routers in between. The choice is remembered in the browser.
 * **Topological Root Cause Analysis (RCA):**
   - When an upstream transit gateway fails, dependent nodes are automatically classified as `INFERRED_DOWN`, preventing alert fatigue.
@@ -73,17 +73,17 @@ Each endpoint keeps the path its traffic uses now (**current**) and the path it 
 
 ## 4. Endpoint Details & Perspective Tabs (`/endpoints/:id`)
 
-Clicking any endpoint opens its detailed forensic view with a live status bar (State, Current Latency, 24h Loss %, Jitter, Time in State, Last Probe) and perspective switcher:
-* **Tab 1: Health & Diagnostics:**
+Clicking any endpoint opens its detailed forensic view with a live status bar (`State`, `Latency now`, `Loss (24h)`, `Jitter (24h)`, `In state since`, `Last probe`) and perspective switcher:
+* **Tab 1: ICMP Health & Diagnostics:**
   - **Per-Cycle Probe Latency & Loss (`ProbeTrendPanel`):** Interactive time-series chart showing average RTT with a min/max latency band and packet-loss markers across the selected window, backed by `endpoint_probe_samples` and `endpoint_probe_hourly`.
   - **State Timeline & Audit Log:** Visual state timeline and paginated transition history.
   - **High-Fidelity Traceroutes & RCA:** View hop-by-hop latency breakdowns, baseline vs. failure trace comparisons, and **Flow Evidence** showing whether traffic continued flowing across routers after ICMP probes failed.
-* **Tab 2: Flow Telemetry & Bandwidth:**
+* **Tab 2: Bandwidth & Flow Telemetry:**
   - **Role Mode Switcher:** View traffic **As exporter** (all traffic traversing this router) or **As participant** (traffic to or from this endpoint).
   - **Bandwidth vs. Correlated View:** Switch between **Bandwidth** (Ingress, Egress, and Transit throughput/packet rate) and **Latency vs. bandwidth** (dual time-aligned charts comparing per-probe ICMP latency/loss directly above flow throughput, filterable by SNMP interface).
   - **Per-Interface Utilization Cards:** Displays average, 95th-percentile (`p95`), and busiest-minute (`peak`) utilization, WAN role badges, and a **Configure Interfaces** modal.
   - **Paths Seen in Flows:** Lists where exporting routers forwarded this endpoint's traffic in the last 24h (`in_if`, `out_if`, `next_hop`, volume, active status) and any sustained route changes recorded over the last 7 days.
-  - **Server-Filtered Conversations Panel:** Drill down into conversations through or with this device with instant IP, service port, DSCP, and quick-triage filters (`All`, `Anomalies`, `QoS`, `Bulk`).
+  - **Server-Filtered Conversations Panel:** Drill down into conversations through or with this device with instant IP, service port, DSCP, and quick-triage filters (`All`, `Anomalies`, `QoS tagged`, `Bulk`).
 
 ---
 
@@ -105,17 +105,15 @@ Administrators configure the platform across five tabs (v3.3.6 order and names):
 Ephemres v3.3.6 includes an asynchronous, non-blocking notification dispatcher supporting major collaboration platforms and corporate email.
 
 ### Microsoft Teams Workflows Setup
-Microsoft Teams supports two integration patterns:
+Ephemres automatically emits a polyglot JSON webhook payload for `Microsoft Teams` channels containing both an **Adaptive Card v1.4** (`attachments`) and fallback **`html_content`** / **`text`** fields, supporting both Power Automate webhook delivery modes without extra settings in Ephemres:
 1. **Flow Bot Adaptive Cards (Recommended)**:
-   - In Microsoft Teams, navigate to your channel and choose **Workflows** -> **Post to a channel when a webhook request is received**.
-   - Copy the generated Webhook URL into Ephemres under **Alert Channels** -> **Add Channel** (Provider: `Microsoft Teams`).
-   - Set Card Style to `Adaptive Card (v1.4)`. The alert will render rich facts, status colors, and incident metrics.
+   - In Microsoft Teams, navigate to your channel and choose **Workflows** → **Post to a channel when a webhook request is received**.
+   - Copy the generated Webhook URL into Ephemres under **Configured Notification Channels** → **+ Add Alert Channel** (Provider: `Microsoft Teams`). The Flow Bot action automatically renders the Adaptive Card (`attachments`) with rich facts, status colors, and incident metrics.
 2. **"Post as User" Fallback (For Restricted Tenants)**:
-   - If your Microsoft 365 tenant administrator has disabled bots (`BotDisabledByAdmin`), configure the workflow to "Post as User" instead of "Flow Bot".
-   - In Ephemres, select **HTML (Simple Webhook)** card style. The dispatcher will transmit a pre-rendered HTML payload compatible with standard user webhooks.
+   - If your Microsoft 365 tenant administrator has disabled bots (`BotDisabledByAdmin`), configure the Power Automate workflow to use **"Post as User"** instead of **"Flow Bot"** and map the card body to `html_content` (or `text`) from the webhook JSON payload.
 
 ### Discord Webhooks Setup
-1. In Discord, navigate to **Server Settings** -> **Integrations** -> **Webhooks** -> **New Webhook**.
+1. In Discord, navigate to **Server Settings** → **Integrations** → **Webhooks** → **New Webhook**.
 2. Select your channel and click **Copy Webhook URL**.
 3. In Ephemres, select provider `Discord`, paste the URL, and select desired severities (`DOWN`, `RECOVERED`). Notifications render with color-coded sidebars.
 
@@ -157,16 +155,16 @@ Always verify channel reachability before saving:
 Ephemres v3.3.6 provides enterprise-grade reporting workflows for compliance audits, executive SLA reviews, and capacity planning.
 
 ### 7.0 Reports for a site, location or tag (v3.3.6)
-The filter bar on **Reports & SLA** limits the summary table, the CSV export and the PDF to the endpoints it matches. "All" in the export and PDF dialogs then means all endpoints in the filter; picking endpoints by hand picks among them. The PDF prints the filter under its scope title. Reports use each endpoint's site, location and tags as assigned now, not as they were during the report period, and say so. The table's own search box is gone: search is in the filter bar.
+The filter bar on **Reports & SLA** limits the summary table, the CSV export and the PDF to the endpoints it matches. "All" in the export and PDF dialogs then means all endpoints in the filter; picking endpoints by hand picks among them. The PDF prints the filter under its scope title. Reports use each endpoint's site, location and tags as currently assigned (not historical snapshots at the time of past incidents) and note this on the report.
 
 ### 7.1 CSV Telemetry Export Stream
 Operators and Administrators can export raw or customized time-series telemetry to CSV:
-1. Navigate to **Reports & SLA** (`/reports`) and click **Export Telemetry**.
+1. Navigate to **Reports & SLA** (`/reports`) and click **Export Telemetry (CSV)**.
 2. The configuration modal allows selecting target endpoints, time range, and metric columns:
    - **Locked Identity Columns:** `Hostname` and `IP Address` are mandatory and automatically preserved.
-   - **Toggleable Metrics:** `Endpoint ID`, `Device Type`, `Timestamp`, `Operational State`, `Detailed State`, `Packet Success Rate / Loss %`, and `Avg Latency (RTT ms)`.
+   - **Toggleable Metrics:** `Endpoint ID`, `Device Type`, `Timestamp UTC`, `Operational State`, `Detailed State`, `Health Score / Packet Loss %`, and `Avg Latency (RTT ms)`.
    - **Quick Actions:** Use **Select All** for a complete data dump, or **Reset to Standard** to restore default operational fields.
-3. Click **Download CSV Stream** to initiate keyset-paginated streaming export protected against CSV formula injection (`=`, `+`, `-`, `@`).
+3. Click **Download CSV Export** to initiate keyset-paginated streaming export protected against CSV formula injection (`=`, `+`, `-`, `@`).
 
 ### 7.2 Executive PDF Reports Generation (`/reports`)
 Generate print-perfect, air-gapped ISO A4 PDF audit documents signed with cryptographic checksum headers:
@@ -175,10 +173,10 @@ Generate print-perfect, air-gapped ISO A4 PDF audit documents signed with crypto
    - **Template A — Availability & SLA Performance:** Compiles objective uptime percentages, cumulative downtime durations, packet loss, average latency (RTT), and recorded outage incident ledger with Root Cause Analysis (RCA).
    - **Template B — Bandwidth & Interface Capacity:** Summarizes exporter routers, per-interface directional bandwidth accounting, line-speed capacity utilization with color-coded warning/critical thresholds, and cross-router forensic top conversations.
    - **Template C — Executive Master Audit Dossier:** Comprehensive 4-part dossier consolidating availability, outage ledgers with RCA, interface capacity metrics, and top transit conversations into a single executive document.
-3. **Select Scope:** Choose between **All Monitored Endpoints** or select individual devices via the target checklist.
+3. **Select Scope:** Choose between **All Monitored Endpoints & Exporters** or select individual devices via the target checklist.
 4. **Select Time Window:** Choose from quick presets (**24 Hours**, **7 Days**, **30 Days**) or configure a **Custom Date Range** with UTC start and end bounds.
 5. **Root Cause Analysis (RCA):** Toggle the **Include Root Cause Analysis (RCA)** checkbox to embed diagnostic summaries directly into the outage incident ledger.
-6. Click **Generate PDF Report** to render and download the document.
+6. Click **Generate & Download PDF** to render and download the document.
    - **Immutability:** The output PDF is compiled directly by the native PDF engine (`app.core.pdf`) with vector formatting, preventing post-export editing.
    - **Integrity Verification:** The server provides a SHA-256 hash in the `X-Report-SHA256` HTTP header for verification without cluttering printed pages.
 
@@ -187,7 +185,7 @@ Administrators can customize corporate identity settings to brand all compiled P
 1. Navigate to **Settings** (`/settings`) and click the **🏢 Organization** tab.
 2. Configure company branding attributes:
    - **Company Name:** Displays prominently in the top header of all PDF reports.
-   - **Department / Unit:** Identifies the operational unit (e.g. `Network Operations Center (NOC)`).
+   - **Department / Business Unit:** Identifies the operational unit (e.g. `Network Operations Center (NOC)`).
    - **Report Footer Disclaimer:** Customized confidentiality or compliance notice rendered at the bottom margin of every page.
    - **Corporate Logo:** Upload a PNG or JPG image (max 1 MB). SVG is not accepted because PDF reports cannot embed it. A real-time preview is rendered instantly.
 3. Click **Save Changes** in the bar at the bottom of the page; the next reports use the new branding.
@@ -196,17 +194,17 @@ Administrators can customize corporate identity settings to brand all compiled P
 
 ## 8. Traffic (`/bandwidth`)
 
-The Traffic page (**Traffic** in the top bar) shows what the routers' flows (NetFlow v5, v9, IPFIX, sFlow v5) and SNMP counters say about your links. v3.3.6 rebuilt it around one question: *how full is each WAN link now, and is that usual?* Everything else on the page is "over the last {window}" below that.
+The Traffic page (**Traffic** in the top bar) shows what the routers' flows (NetFlow v5, v9, IPFIX, sFlow v5) and SNMP counters say about your links, answering two primary questions: *how full is each WAN link now, and is that usual?* Detailed breakdowns "over the last {window}" appear below.
 
 ### 8.1 What the page covers: filter, device and window
-* **Filter bar.** The same filter as the dashboard, reports and map: site, location, tags, type and search. It picks **routers** (devices that export flows or are polled over SNMP); every figure on the page is the traffic those routers saw. Hosts are not filtered on their own.
+* **Filter bar.** Provides site, location, tags, type, and search filtering across **routers** (devices that export flows or are polled over SNMP); every figure on the page reflects the traffic those routers observed. Individual endpoints are not filtered separately on this page.
 * **Device picker.** Narrows the page to one router. Devices are grouped by site; one that sends no flows (polled over SNMP only) is marked "(SNMP)". A device outside the filter shows nothing, and the page lets it go when the filter changes. Old links with `?exporter_id=` still open on the device.
 * **Window.** 1h, 6h, 24h, 7d or 30d, kept in the address (`?window=24h`) and remembered for the browser tab. Charts are per minute up to 6h and per hour beyond; conversation figures are per minute at 1h and per hour beyond.
 * **Unregistered sources.** A router sending flows that isn't enrolled is not in the picker. One line says "2 unregistered sources sending flows"; **Review** lists each with its flows per second and when it was last seen, and admins can **Enroll** it or **Link** it to an existing endpoint. Its flows are not stored until then.
 * **Updates.** The page updates itself once a minute, about 15 seconds past the minute, once the last minute's totals are written. The line under the title says when it last updated. **Pause** holds the page still and **Resume** updates it at once; nothing updates while the browser tab is hidden. **↻ Refresh** updates on demand.
-* **When something can't be loaded (v3.3.6).** Each part of the page is loaded on its own, so one failure no longer hides the rest. A line under the title names what is missing and why, for example "Could not load top talkers, interfaces: the server took too long to answer for this period", with **Try again**. What happens to the old figures depends on what you changed: after a change of window, filter or device they are cleared ("Left empty rather than showing figures from another period"); when nothing changed they stay, with the time they are from ("Still showing the figures from 14:05"). The line under the title reads "Last update incomplete" until every part loads again.
+* **When something can't be loaded.** Each panel loads independently, so a failure in one panel does not hide the others. A line under the title names what is missing and why, for example "Could not load top talkers, interfaces: the server took too long to answer for this period", with **Try again**. After changing the window, filter, or device, stale figures are cleared ("Left empty rather than showing figures from another period"); on periodic refreshes without parameter changes, previous figures stay visible with their timestamp ("Still showing the figures from 14:05"). The line under the title reads "Last update incomplete" until every part loads again.
 * **Busy server.** The six heaviest views (top talkers, conversations, applications, the security summary, interfaces and the chart) take turns on the database so the rest of Ephemres stays quick. If one waits 20 seconds the page says the server is busy with other Traffic queries: try again, or pick a shorter window. Several tabs left open on a 7-day window are the usual cause.
-* **Router clocks (v3.3.6).** Traffic is placed in time by when it arrived whenever a router's clock is more than 2 minutes out, so a router without NTP no longer shows its traffic an hour away or not at all. The flow collector's log names the router and the offset ([Flow guide §2.7](netflow-guide.md)).
+* **Router clocks.** Whenever a router's clock is more than 2 minutes ahead of or behind the server, Ephemres shifts its flow timestamps by that offset (falling back to arrival time only if a flow still lands in the future or is more than 24 hours old), ensuring un-synchronized routers still plot accurately. The flow collector's log names the router and the offset ([Flow guide §2.7](netflow-guide.md#27-router-clock-ntp)).
 * **Counted once.** Traffic between two sites crosses two routers and both report it. Everywhere on the page (and in the PDF) a conversation counts once, at the larger report, however many routers saw it.
 
 ### 8.2 Now: each WAN link against its capacity
@@ -246,12 +244,12 @@ Links are WAN links when they have the WAN role in the interface editor (section
 * **Columns:** site and device (across devices), interface, speed, **Now in** / **Now out** (the same five minutes as section 8.2), **Last {window}: avg / P95 / peak** utilisation (without a speed: the average rates), source (SNMP or Flows) and status. The P95 marker's tooltip says what it is the 95th percentile of: one-minute averages, or hourly averages on windows over 7 days and on large fleets (about 350 interfaces or more over 24 hours), where reading every minute took too long. With hourly figures the table covers the whole hours of the window, so up to an hour less than asked; the peak is still the busiest minute. Every column sorts: click once ascending, twice descending, a third time back to the default order.
 * **Status.** For a polled router, from SNMP: Up, Down, Shut down, or "SNMP not answering". Down time in the window is spelled out: "down 40 min, Thu 14:00", "down since …", or "down 3 times, 1 h 20 min in all". Routers that only export flows show "Traffic seen" or "Idle".
 * **Click a row** across devices to open that router with the interface isolated in the chart.
-* **Interface editor (admins).** **⚙ Configure interfaces**, or **✎** on a row, opens the router's editor: a name, the speed (presets from 10 Mb/s to 100 Gb/s or a custom figure; left empty, SNMP's speed is used), the role (WAN or not) and, on WAN links with a speed, the **Traffic alert** choice (Default, Custom % and minutes, or Off). Saving applies at once to the page and to PDF reports.
+* **Interface editor (admins).** **⚙ Configure Interfaces**, or **✎** on a row, opens the router's editor: a name, the speed (presets from 10 Mb/s to 100 Gb/s or a custom figure; left empty, SNMP's speed is used), the role (WAN or not) and, on WAN links with a speed, the **Traffic alert** choice (Default, Custom % and minutes, or Off). Saving applies at once to the page and to PDF reports.
 
 ### 8.5 Conversations
 A conversation is a request and its reply together (v3.3.6): the two addresses, the protocol and the service port over the window, filtered, counted and paged on the server.
 * **Host and Peer.** The host is the inside address (a monitored endpoint or a private address) when only one side is inside, otherwise the lower address. Under the volume, **↑** is what the host sent and **↓** what it received.
-* **Names.** An address that is no endpoint gets a name when one is known: a provider's (Microsoft 365, Teams, Google, AWS, CloudFront, Cloudflare, Zoom) from the address ranges they publish, shipped with each release, or else the name reverse DNS gives through this server's resolver. Hover to see which. DNS names are looked up in the background, so a name can appear at the next update.
+* **Names.** An address that is no endpoint gets a name when one is known: a provider's (Microsoft 365, Teams, Google, AWS, CloudFront, Cloudflare, Zoom) from the published range table shipped with each release (which administrators can refresh between releases with `deploy/update-provider-ranges.sh`; see [Deployment §10](deployment.md#10-ongoing-maintenance--decommissioning)), or else the name reverse DNS gives through this server's resolver. Hover to see which. DNS names are looked up in the background, so a name can appear at the next update.
 * **Quick filters:** All, Anomalies, QoS tagged and Bulk, each with its count over every matching conversation (not just the page shown). **Bulk** means full-size packets (1100 B on average or more), seen for at least 30 minutes, at 5 Mb/s or more while seen: backups and replication, not a large download.
 * **Sort** by volume, flows or packets. Type an address or a port in the box, or click an address, port or QoS class in a row, to filter by it; the filters show as chips you can remove.
 * **Site.** Each row names the sites of the routers that saw it; hover for the routers ("Seen by abj-rtr1 (Abuja), hq-rtr1 (Lagos HQ)"). A conversation between two sites lists both. Its volume is counted once.
@@ -271,14 +269,14 @@ Share of traffic by DSCP class, and the QoS-marked conversations. The tab's coun
 
 ## 9. SNMP Polling (v3.3.6)
 
-With SNMP, Ephemres reads each device's interface names, speeds and up/down status itself, and notices reboots. You no longer have to type interface names, and link speeds come from the device.
+With SNMP, Ephemres reads each device's interface names, speeds and up/down status automatically from the device instead of requiring manual entry.
 
 1. **Credential sets.** Settings → Data collection → **SNMP credential sets** → **Add credential set**. A set is named (for example "Branch v3" or "Meraki") and holds:
    - a v2c community, or a v3 user with its authentication and privacy protocols;
    - **Use the authentication password for privacy too** for devices that take one password for both (Meraki, UniFi);
    - under **Advanced**: port, timeout, retries and context name.
 
-   Enter a device address and press **Test** to see what that device answers before saving: interfaces, 64-bit counters, LLDP/CDP neighbours, and what one read costs. The dialog warns on leading or trailing spaces in community strings and passwords, and suggests choosing **Privacy: None** when an `authPriv` test fails against an `authNoPriv` device. Passwords are never shown again after saving: leave a password field empty when editing to keep it. Deleting a set stops polling its endpoints.
+   Enter a device address and press **Test** to see what that device answers before saving: interfaces, 64-bit counters, LLDP/CDP neighbors, and what one read costs. The dialog warns on leading or trailing spaces in community strings and passwords, suggests choosing **Privacy: None** when an `authPriv` test fails against an `authNoPriv` device, and notes the net-snmp vs. Cisco key-stretching difference when selecting AES-192 or AES-256 (`aes192`/`aes256` vs. `aes192c`/`aes256c`). Passwords are never shown again after saving: leave a password field empty when editing to keep it. Deleting a set stops polling its endpoints.
 2. **Assign sets to endpoints.** In the endpoint form (**SNMP credentials**), or for many at once: select endpoints on the dashboard and use **Set SNMP** in the selection bar. **None** turns SNMP off for them.
 3. **Switch SNMP on.** Settings → Data collection → **SNMP polling**, then **Save Changes**.
 
@@ -299,21 +297,21 @@ With SNMP, Ephemres reads each device's interface names, speeds and up/down stat
   - The switch is per minute: minutes from before SNMP was switched on (or while the device did not answer) still show flow figures, so there is no gap and nothing is counted twice.
   - The newest minute fills in at the next poll.
   - Errors and discards are recorded too.
-  - A link with no flow export can now raise **Traffic high** from its counters. **Link silent** stays a flow alarm: it means the router stopped exporting flows.
-- **Neighbours:** the SNMP panel lists what each device reports over LLDP and CDP:
-  - the local port, the neighbour, its port and its address;
-  - **monitored** when the neighbour is one of your endpoints (matched by address, then MAC, then name);
+  - A WAN link polled over SNMP raises **Traffic high** and **Back to normal** from its counters even without flow export. **Link silent** stays a flow alarm: it means the router stopped exporting flows.
+- **Neighbors:** the SNMP panel lists what each device reports over LLDP and CDP:
+  - the local port, the neighbor, its port and its address;
+  - **monitored** when the neighbor is one of your endpoints (matched by address, then MAC, then name);
   - **Add as endpoint** for the others, which opens the add form filled in.
-- **Switches on the map:** devices traceroute cannot place (on the server's own subnet, previously hung straight under the root) now hang from the neighbour that links them to the rest of the network. An access switch sits under its core switch, which sits under the router.
-  - These links are drawn dotted in teal and labelled **Link found by LLDP/CDP**.
+- **Switches on the map:** devices that traceroute cannot place (such as switches on the server's own subnet) attach under the neighbor that links them to the rest of the network. An access switch sits under its core switch, which sits under the router.
+  - These links are drawn dotted in teal and labeled **Link found by LLDP/CDP**.
   - A parent you set by hand still wins.
   - Root-cause analysis follows them: when a switch and the devices behind it go down, the incident names the switch, and those devices are listed as its symptoms.
 - **WAN link down / up:** a WAN link going down or coming back sends **Link down** / **Link up** to the alert channels that tick them (Settings → Alerts → channel → *WAN links (SNMP)*; none get them until ticked).
-- **Re-trace on link down:** a link going down or up on a device other endpoints route through re-traces those routes after one cycle, as when the device itself goes down. The device is recognised by any of its addresses, not only the monitored one.
+- **Re-trace on link down:** a link going down or up on a device other endpoints route through re-traces those routes after one cycle, as when the device itself goes down. The device is recognized by any of its addresses, not only the monitored one.
 
 **How often:**
 - Status every poll interval.
 - Names and speeds when the device reports a change, and every 15 minutes.
 - The whole device after a reboot, on Probe now, after 3 failed polls, and daily.
 
-Each device is polled one request at a time, and polls are spread over the interval. See the SNMP guide for device setup and troubleshooting.
+Each device is polled one request at a time, and polls are spread over the interval. See the [SNMP Guide](snmp-guide.md) for device setup and troubleshooting.

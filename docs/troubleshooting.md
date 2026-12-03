@@ -15,13 +15,13 @@ Ephemres incorporates a dual-logging architecture: all standard console output i
 | **API Server Daemon** | `journalctl -u ephemres-api`<br>`/var/log/ephemres/ephemres-api.log` | Native ASGI REST request logs, authentication events, session validation, route handling, settings updates, and background workers. | 10 MB per file, 5 rotated backups (max 60 MB total). |
 | **Monitoring Engine** | `journalctl -u ephemres-engine`<br>`/var/log/ephemres/ephemres-engine.log` | 60-second ICMP sweep cycles (5 pings @ 8.0s), route traceroutes, RCA analysis, gap detection, and state transitions. | 10 MB per file, 5 rotated backups (max 60 MB total). |
 | **Flow Collector Daemon** *(v3.2.0+)* | `journalctl -u ephemres-flowd`<br>`/var/log/ephemres/ephemres-flowd.log` | Passive NetFlow v5/v9, IPFIX, and sFlow v5 UDP packet decoding, template caching, and in-memory aggregation to TimescaleDB. | 10 MB per file, 5 rotated backups (max 60 MB total). |
-| **SNMP Poller Daemon** *(v3.3.6+)* | `journalctl -u ephemres-snmpd`<br>`/var/log/ephemres/ephemres-snmpd.log` | SNMPv2c/v3 interface status, counters, LLDP/CDP neighbours, reboot clocks, and per-device quirk profiling. | 10 MB per file, 5 rotated backups (max 60 MB total). |
+| **SNMP Poller Daemon** *(v3.3.6+)* | `journalctl -u ephemres-snmpd`<br>`/var/log/ephemres/ephemres-snmpd.log` | SNMPv2c/v3 interface status, counters, LLDP/CDP neighbors, reboot clocks, and per-device quirk profiling. | 10 MB per file, 5 rotated backups (max 60 MB total). |
 | **Platform Error Aggregator** | `/var/log/ephemres/error.log` | Unified platform-wide sink capturing all `ERROR` and `CRITICAL` log records across all Ephemres Python components. | 10 MB per file, 3 rotated backups (max 40 MB total). |
 | **Reverse Proxy (Nginx)** | `/var/log/nginx/access.log`<br>`/var/log/nginx/error.log` | Inbound client HTTP requests, TLS termination, SSE long-polling connection lifecycle, and upstream proxy dispatch. | Managed by system `logrotate` (daily / weekly compression). |
 | **Database & Cache Services** | `journalctl -u postgresql`<br>`/run/ephemres/ephemres_faststore_*.sqlite3` (`/dev/shm` fallback) | PostgreSQL query execution, TimescaleDB hypertable compression jobs, connection pool metrics, and FastStore In-RAM IPC WAL engine state. | Managed by PostgreSQL engine and FastStore RAM lifecycle. |
 
 > [!NOTE]
-> **Total Log Footprint Ceiling**: Application file logging in `/var/log/ephemres/` is bounded to a maximum ceiling of **$\sim$280 MB** across all services combined (4 service logs $\times$ 60 MB + 40 MB error log), preventing disk exhaustion on lean edge or VPS instances.
+> **Total Log Footprint Ceiling**: Application file logging in `/var/log/ephemres/` is bounded to a maximum ceiling of **~280 MB** across all services combined (4 service logs × 60 MB + 40 MB error log), preventing disk exhaustion on lean edge or VPS instances.
 
 ---
 
@@ -77,17 +77,18 @@ sudo tail -n 100 /var/log/nginx/access.log | awk '{print $7, $9}'
 | Observable Symptom | Primary Log Target | High-Signal Search Term / Pattern | Immediate Triage Action |
 | :--- | :--- | :--- | :--- |
 | **Daemon in crash loop on boot** (`status=1/FAILURE`) | `journalctl -u ephemres-engine -n 100` | `asyncpg.exceptions`, `InternalServerError`, `max_tuples_decompressed` | Check TimescaleDB chunk pruning (Section 2.H). |
-| **User repeatedly kicked to login page** | `/var/log/ephemres/ephemres-api.log`<br>`journalctl -u ephemres-api` | `Session evicted`, `quota exceeded`, `HTTPException: 401` | Check multi-worker session store sync (Section 2.I). |
-| **Browser shows "Unable to connect" / HTTP 502** | `/var/log/nginx/error.log`<br>`journalctl -u ephemres-api` | `connect() failed (111: Connection refused)`, `Uvicorn running` | Verify Uvicorn socket listening on `127.0.0.1:8000`. |
-| **Probe sweeps failing with permission errors** | `journalctl -u ephemres-engine` | `Operation not permitted`, `socket.error: [Errno 1]` | Check the unit's `AmbientCapabilities` (Section 2.A). |
+| **User repeatedly kicked to login page** | `/var/log/ephemres/ephemres-api.log`<br>`journalctl -u ephemres-api` | `401 AUTH REJECTED` | Check multi-worker session store sync or session eviction (Section 2.I). |
+| **Browser shows "Unable to connect" / HTTP 502** | `/var/log/nginx/error.log`<br>`journalctl -u ephemres-api` | `connect() failed (111: Connection refused)`, `Uvicorn running` | Verify Uvicorn socket listening on `127.0.0.1:8000` (Section 2.E). |
+| **Probe sweeps failing with permission errors** | `journalctl -u ephemres-engine` | `Privileged raw socket ping failed`, `CAP_NET_RAW missing` | Check the unit's `AmbientCapabilities` (Section 2.A). |
 | **Services fail to start: `Insecure configuration`** or systemd `Failed to load environment files` | `journalctl -u ephemres-api` | `the JWT signing key is the default development secret`, `shorter than 32 characters`, `ephemres.env: No such file` | `/etc/ephemres/ephemres.env` is missing, unreadable by `ephemres`, or lacks `EPHEMRES_SECRET_KEY`. Restore it from the backup's `.key` file (keep the same key, or saved alert channel secrets cannot be decrypted), `chmod 600`, `chown ephemres:ephemres`. |
-| **Account locked / HTTP 403 on login** | `/var/log/ephemres/ephemres-api.log` | `Account temporarily locked`, `record_failed_attempt` | Wait 15 minutes for the lockout to expire, or reset `admin` with `reset-admin-password.sh` (Sections 2.B and 2.C). |
-| **Saving or signing in fails with HTTP 403 "came from another site's page"** (v3.3.6) | `/var/log/ephemres/ephemres-api.log` | `Refused POST`, `sent from` | The page was opened under an address the API does not count as its own (Section 2.M). |
-| **Traffic page: "Could not load ..." or "The server is busy with other Traffic queries"** (v3.3.6) | `/var/log/ephemres/ephemres-api.log` | `504`, `503`, `took too long` | Pick a shorter window, close extra Traffic tabs (Section 2.N). |
-| **A router's traffic missing, or flow records dropped** (v3.3.6) | `journalctl -u ephemres-flowd` | `left out`, `refused`, `clock of flow exporter` | See [Flow guide §7](netflow-guide.md): a wrong router clock, or an export with impossible values. |
-| **API answers 400 "NUL character" or 422 "64-bit integer"** (v3.3.6) | browser or script output | `%00`, `Input should be a 64-bit integer` | The request itself is wrong (a `%00` in the address, a page number beyond 2,000,000,000). Fix the client. |
-| **Live SSE cards not updating / split-brain** | `/var/log/ephemres/ephemres-api.log` | `TelemetryRelay: listener error`, `FastStoreEventBroker` | Verify PostgreSQL `LISTEN` or FastStore in-memory IPC state (`/run/ephemres`). |
-| **Historical charts or SLA blank** | `/var/log/ephemres/ephemres-api.log` | `timedatectl`, `clock skew`, `unknown_seconds` | Synchronize NTP clock and timezone (Section 2.G). |
+| **Account locked / HTTP 403 on login** | `/var/log/ephemres/ephemres-api.log` | `403 AUTH REJECTED` (on `/api/v1/auth/login`) | Wait 15 minutes for the lockout to expire, or reset `admin` with `reset-admin-password.sh` (Sections 2.B and 2.C). |
+| **Saving or signing in fails with HTTP 403 "came from another site's page"** | `/var/log/ephemres/ephemres-api.log` | `Refused POST`, `sent from` | The page was opened under an address the API does not count as its own (Section 2.M). |
+| **Traffic page: "Could not load ..." or "The server is busy with other Traffic queries"** | `/var/log/ephemres/ephemres-api.log` | `Query timed out on`, `504 SERVER ERROR`, `503 SERVER ERROR` | Pick a shorter window, close extra Traffic tabs (Section 2.N). |
+| **A router's traffic missing, or flow records dropped** | `journalctl -u ephemres-flowd` | `left out`, `refused`, `clock of flow exporter` | See [Flow guide §7](netflow-guide.md): a wrong router clock, or an export with impossible values. |
+| **SNMP polling shows `No reply`, `Credentials refused`, or stops updating** | `journalctl -u ephemres-snmpd`<br>`/var/log/ephemres/ephemres-snmpd.log` | `snmpd: scheduler error`, `no reply`, `Credentials refused` | Verify SNMP is enabled, check UDP 161 ACLs/credentials, and test with `monitoring.snmp.survey` (Section 2.Q & [SNMP Guide §5](snmp-guide.md#5-when-it-does-not-answer)). |
+| **API answers 400 "NUL character" or 422 "64-bit integer"** | browser or script output | `%00`, `Input should be a 64-bit integer` | The request itself is wrong (a `%00` in the address, a page number beyond 2,000,000,000). Fix the client. |
+| **Live SSE cards not updating / split-brain** | `/var/log/ephemres/ephemres-api.log` | `TelemetryRelay: subscription to`, `FastStoreEventBroker.publish error` | Verify PostgreSQL `LISTEN` or FastStore in-memory IPC state (`/run/ephemres`) (Section 2.K). |
+| **Historical charts or SLA blank** | `timedatectl status` (host clock check) | Out-of-sync NTP (`System clock synchronized: no`) or wrong timezone | Synchronize NTP clock and timezone (Section 2.G). |
 
 ---
 
@@ -101,8 +102,8 @@ sudo tail -n 100 /var/log/nginx/access.log | awk '{print $7, $9}'
   systemctl show ephemres-engine -p AmbientCapabilities
   systemctl show ephemres-api -p AmbientCapabilities
 
-  # If missing, reinstall the shipped unit files and restart
-  sudo cp /opt/ephemres/deploy/ephemres-{api,engine,flowd}.service /etc/systemd/system/
+  # If missing, reinstall the shipped unit files (for the capability-using services, or all four units) and restart
+  sudo cp /opt/ephemres/deploy/ephemres-{api,engine,flowd,snmpd}.service /etc/systemd/system/
   sudo systemctl daemon-reload
   sudo systemctl restart ephemres-api ephemres-engine
 
@@ -215,7 +216,7 @@ sudo tail -n 100 /var/log/nginx/access.log | awk '{print $7, $9}'
 * **Cause**:
   - `endpoint_events` is a TimescaleDB hypertable with an automated chunk compression policy for records older than 7 days.
   - When the engine restarts after an outage or extended operations where unclosed historical events accumulated in compressed chunks, updating rows without bounding the query forces TimescaleDB to decompress all historical chunks across database history.
-  - TimescaleDB's default safety limit (`max_tuples_decompressed_per_dml_transaction = 100000`) halts the update with an `InternalServerError`, causing `ephemres-engine` to fail during `resolve_startup_state()`.
+  - TimescaleDB's default safety limit (`max_tuples_decompressed_per_dml_transaction = 100000`) halts the update with an `InternalServerError` unless disabled. Note that `install.sh`, `upgrade.sh`, and `resolve_startup_state()` configure this setting automatically in `v3.3.6`, so manual remediation is mainly needed on custom PostgreSQL setups or restricted database roles.
 * **Fix**:
   1. Configure the decompression limit threshold to 0 (unlimited) at the database level:
      ```bash
@@ -279,7 +280,7 @@ default 2 workers that is at most 80 connections, against PostgreSQL's default `
     asyncpg.exceptions.TooManyConnectionsError: sorry, too many clients already
     ```
   - Requests answer **503** with `Retry-After` ("Ephemres can't reach its database right now"),
-    and `/health/readiness` answers 503 with `"database": {"status": "busy"}`. Every pooled
+    and `/api/v1/health/readiness` (or `/health/readiness` when probing `127.0.0.1:8000` directly) answers 503 with `"database": {"status": "busy"}`. Every pooled
     connection stayed in use for `database.pool_timeout` seconds (5): usually a long lock or a
     slow query is holding them.
 * **Cause**:
@@ -310,7 +311,9 @@ default 2 workers that is at most 80 connections, against PostgreSQL's default `
      `max_connections` only changes when PostgreSQL restarts (a reload is not enough):
      ```bash
      sudo systemctl restart postgresql
-     sudo systemctl restart ephemres-api ephemres-engine
+     sudo systemctl restart ephemres-api ephemres-engine ephemres-snmpd
+     # If flow ingestion is enabled:
+     sudo systemctl is-enabled ephemres-flowd &>/dev/null && sudo systemctl restart ephemres-flowd || true
      ```
      The API logs `Database connection budget: up to N of M connections (this worker's pool: P).`
      once the numbers fit. If `P` is not the `EPHEMRES_API_DB_POOL` you set, the line before it
@@ -318,8 +321,8 @@ default 2 workers that is at most 80 connections, against PostgreSQL's default `
 
 ### K. FastStore Inspection & Diagnostics (`/run/ephemres`)
 * **Symptoms**:
-  - NetFlow telemetry not reaching rollup tables, or real-time event broadcasts stalling when Performance Mode is active.
-* **Files**: FastStore keeps its SQLite file in `/run/ephemres` (`/dev/shm` when that is missing): `ephemres_faststore_u<uid>_db0.sqlite3`, shared by every service for events and exporter discovery. Sessions and sign-in lockouts are in PostgreSQL in both modes, so a reboot signs nobody out. Flows themselves no longer pass through FastStore; for flow loss see `journalctl -u ephemres-flowd | grep "last minute"` ([NetFlow guide §7](netflow-guide.md)).
+  - Unregistered flow exporter banner not updating, or real-time event broadcasts stalling when Performance Mode is active.
+* **Files**: FastStore keeps its SQLite file in `/run/ephemres` (`/dev/shm` when that is missing): `ephemres_faststore_u<uid>_db0.sqlite3`, shared by every service for events and exporter discovery. Sessions and sign-in lockouts are stored in PostgreSQL in both modes, so a reboot signs nobody out. Flows pass directly from the collector to the aggregator in memory rather than through FastStore; for flow loss see `journalctl -u ephemres-flowd | grep "last minute"` ([NetFlow guide §7](netflow-guide.md)).
 * **Diagnosis**:
   1. Inspect the files' existence, permissions, and size:
      ```bash
@@ -338,26 +341,6 @@ default 2 workers that is at most 80 connections, against PostgreSQL's default `
      sudo rm -f /run/ephemres/ephemres_faststore* /dev/shm/ephemres_faststore*
      sudo systemctl start ephemres-api ephemres-engine ephemres-flowd ephemres-snmpd
      ```
-
-### Database outages
-What each service does while PostgreSQL is unavailable, without anyone restarting it:
-
-* **API:** requests that need the database answer `503` with `Retry-After`, and the UI shows a notice. Nobody is signed out; sessions are valid again as soon as the database returns. `/health/liveness` stays 200 and `/health/readiness` answers 503. Listeners for live events and alerts reconnect by themselves. The alert leader steps down if its database connection dies and takes part in the next election.
-* **Engine:** keeps probing. Each endpoint holds up to 240 cycles (4 hours) in memory and writes them with their real times when the database returns, so history and availability come out as if it had never left. Past that, the oldest are dropped and recorded as a `DATABASE_DISCONNECT` monitoring gap.
-* **Alerts:** a state change still in effect when the database returns alerts then. One that started and ended during the outage is recorded in history without an alert.
-* **flowd:** keeps collecting and holds flows in memory up to `flow.buffer_memory_limit_mb`, then writes the backlog.
-* **Service restarts:** an engine that restarts during an outage loses what it was holding. The stop is recorded as a monitoring gap.
-
-`systemctl stop postgresql` no longer stops the Ephemres services; they wait and retry.
-
-### Stuck API workers
-A worker whose event loop stops running for 30 s exits and uvicorn starts a replacement. The service itself does not restart, and the other worker keeps answering meanwhile. The cause is a bug: something blocking the event loop. To find it, read the stacks the worker printed as it exited:
-
-```bash
-journalctl -u ephemres-api | grep -A25 "Event loop stuck"
-```
-
-Each thread's stack follows. The stuck one is the thread whose frames run through `asyncio/runners.py`: the line above them is where the event loop was blocked. If the stuck worker was sending alerts, the other worker takes over within a few seconds, but a state change in the 30 s it was stuck does not alert. The dashboard and history still show it. If both workers are stuck, both are replaced and requests fail for those 30 s.
 
 ### L. Audit log health and latency from before v3.3.5
 * **What you see**: in an endpoint's audit log (state transition history), some older periods show a health or average latency that doesn't fit the period. For example, an UP period of several hours that ended in an outage shows **0 % health** and no latency, or a DOWN period shows a latency.
@@ -397,6 +380,44 @@ The Traffic page loads each of its parts on its own and names the ones that fail
 * **"the server took too long to answer for this period"** (HTTP 504): one query passed the 10-second limit. Pick a shorter window, or narrow the page with the filter or the device picker. On a large network the 7-day conversations view is the heaviest.
 * **"The server is busy with other Traffic queries"** (HTTP 503 after a 20-second wait): the heavy Traffic views take turns on the database, a quarter of each API worker's connection pool at a time (2 per worker with the service's default `EPHEMRES_API_DB_POOL=10`), so the dashboard and alerts keep their connections. Close Traffic tabs that sit on a long window; each asks again every minute.
 * If either persists on short windows, check the database (Section 2.J) and what flowd stores per minute ([Flow guide §7](netflow-guide.md)): very many distinct conversations per minute make every Traffic query slower.
+
+### O. Database outages
+What each service does while PostgreSQL is unavailable, without anyone restarting it:
+
+* **API:** requests that need the database answer `503` with `Retry-After`, and the UI shows a notice. Nobody is signed out; sessions are valid again as soon as the database returns. `/api/v1/health/liveness` stays `200` and `/api/v1/health/readiness` answers `503` (the same endpoints at `/health/liveness` and `/health/readiness` apply when querying `127.0.0.1:8000` directly). Listeners for live events and alerts reconnect by themselves. The alert leader steps down if its database connection dies and takes part in the next election.
+* **Engine:** keeps probing. Each endpoint holds up to 240 cycles (4 hours) in memory and writes them with their real times when the database returns, so history and availability come out as if it had never left. Past that, the oldest are dropped and recorded as a `DATABASE_DISCONNECT` monitoring gap.
+* **Alerts:** a state change still in effect when the database returns alerts then. One that started and ended during the outage is recorded in history without an alert.
+* **flowd:** keeps collecting and holds flows in memory up to `flow.buffer_memory_limit_mb`, then writes the backlog.
+* **snmpd:** stays running (`Wants=postgresql.service`), logs `snmpd: scheduler error`, and retries every second. Once PostgreSQL returns, counter deltas spanning more than 3 poll intervals are discarded so multi-interval outages do not produce inflated traffic spikes.
+* **Service restarts:** an engine that restarts during an outage loses what it was holding. The stop is recorded as a monitoring gap.
+
+`systemctl stop postgresql` does not stop the Ephemres services; they wait and retry.
+
+### P. Stuck API workers
+A worker whose event loop stops running for 30 s exits and uvicorn starts a replacement. The service itself does not restart, and the other worker keeps answering meanwhile. The cause is a bug: something blocking the event loop. To find it, read the stacks the worker printed as it exited:
+
+```bash
+journalctl -u ephemres-api | grep -A25 "Event loop stuck"
+```
+
+Each thread's stack follows. The stuck one is the thread whose frames run through `asyncio/runners.py`: the line above them is where the event loop was blocked. If the stuck worker was sending alerts, the other worker takes over within a few seconds, but a state change in the 30 s it was stuck does not alert. The dashboard and history still show it. If both workers are stuck, both are replaced and requests fail for those 30 s.
+
+### Q. SNMP Polling Issues (`ephemres-snmpd`)
+* **Symptoms**:
+  - Endpoint SNMP panel reports **No reply**, **Credentials refused**, or **Error**, or stops updating interface counters and LLDP/CDP neighbors.
+* **Diagnosis & Fix**:
+  1. Confirm global SNMP polling is enabled under **Settings → Data collection → SNMP polling** and that the endpoint has an SNMP credential set assigned.
+  2. Inspect live poller logs and recent errors:
+     ```bash
+     sudo systemctl status ephemres-snmpd
+     sudo journalctl -u ephemres-snmpd -n 100 -f
+     ```
+  3. Run a standalone read-only SNMP survey from the Ephemres server as user `ephemres` (which uses the same source IP and firewall/ACL path as `ephemres-snmpd`):
+     ```bash
+     sudo -u ephemres env PYTHONPATH=/opt/ephemres/backend:/opt/ephemres \
+         /opt/ephemres/venv/bin/python -m monitoring.snmp.survey <device_ip> --version 3 --user <user> --auth sha --priv aes
+     ```
+  4. Verify UDP port `161` reachability and device ACLs / allow lists (e.g., Cisco ACLs, Meraki WAN appliance services, Sophos Device Access zones). For full error message meanings (including AES-192/256 key-stretching mismatches and silent v3 rejections), see [SNMP Guide §5](snmp-guide.md#5-when-it-does-not-answer).
 
 ---
 

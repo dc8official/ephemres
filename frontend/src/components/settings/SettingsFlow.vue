@@ -122,7 +122,7 @@
             v-model.number="settings.flowSamplingMultiplier" 
             class="setting-input font-mono tnum" 
             min="1" 
-            max="100000" 
+            max="1000000" 
             @input="emitChange"
           />
         </div>

@@ -19,31 +19,37 @@ Ephemres v3.3.6 operates on a strict **zero-dependency runtime foundation**. Asi
 ephemres/
 ├── backend/
 │   ├── app/
-│   │   ├── core/           # Layer 0: 12 Pure-Stdlib Infrastructure Engines
+│   │   ├── core/           # Layer 0: 12 Primary Core Engines (+5 support modules: libcrypto, annotations, background, pdf_fonts, pdf_ttf)
 │   │   │   ├── asgi.py         # Native ASGI 3.0 router, dependency injection, SSE
 │   │   │   ├── orm.py          # Native Async ORM compiled directly over asyncpg
 │   │   │   ├── schema.py       # Pure-stdlib SchemaModel validation & serialization
 │   │   │   ├── faststore.py    # In-RAM /run/ephemres (/dev/shm) SQLite WAL cache, pub/sub & streams
 │   │   │   ├── migrator.py     # Native async migration engine (0001-0028)
-│   │   │   ├── crypto.py       # Scrypt key derivation & AES-256-GCM encryption
+│   │   │   ├── crypto.py       # HKDF-SHA256 key derivation & AES-256-GCM secret encryption
 │   │   │   │                   # (shared OpenSSL ctypes binding in libcrypto.py)
 │   │   │   ├── restore.py      # Cross-version database backup restoration engine
 │   │   │   ├── http_client.py  # Asynchronous socket HTTP client with SSRF defense
-│   │   │   ├── netlink.py      # Linux kernel RTNETLINK & /proc stat readers
-│   │   │   ├── pdf.py          # Direct binary PDF 1.4 vector emitter
+│   │   │   ├── netlink.py      # Local subnet discovery (/proc/net/* & ioctl)
+│   │   │   ├── pdf.py          # Direct binary PDF 1.5 vector emitter
 │   │   │   ├── template.py     # Jinja2-compatible AST template compiler
 │   │   │   └── watchdog.py     # Systemd sd_notify watchdog supervisor
+│   │   ├── data/           # Published cloud/provider IP range tables (provider_ranges.json)
 │   │   ├── models/         # Declarative database models (app.core.orm)
 │   │   ├── schemas/        # API request & response schemas (app.core.schema)
 │   │   ├── repositories/   # Data access repositories
 │   │   ├── routers/        # HTTP & SSE endpoints (app.core.asgi)
 │   │   ├── services/       # Domain business logic & alert dispatchers
+│   │   ├── config.py       # TOML + environment configuration parser
+│   │   ├── database.py     # asyncpg connection pool & session helpers
 │   │   ├── logging_config.py # Console + rotating file logging (setup_logging)
+│   │   ├── seed_admin.py   # Admin bootstrap & legacy default-password rotation CLI
+│   │   ├── version.py      # Single source of truth for release version string
 │   │   └── main.py         # EphemresApp initialization & lifecycle
 │   ├── migrations/         # Migration versions (0001-0028)
 │   ├── requirements.txt    # Runtime dependencies (uvicorn, httptools, uvloop, asyncpg)
-│   └── requirements.lock   # The same, with every package pinned and hashed (servers install this)
-├── frontend/               # Vue 3 (Composition API), Vite, PrimeVue Aura, native fetch
+│   ├── requirements.lock   # The same, with every package pinned and hashed (servers install this)
+│   └── requirements-dev.txt # Development & test tooling (pytest, anyio, httpx for TestClient)
+├── frontend/               # Vue 3 (Composition API), Vue Router, Vite, PrimeVue Aura, Vis-Network, native fetch
 ├── monitoring/             # Monitoring sweeper, synthetic probes, flow daemon (flow/), SNMP poller (snmp/)
 ├── deploy/                 # Systemd units, install.sh, upgrade.sh, restore.sh, nginx config
 ├── devtools/differential/  # Dev-only: the core checked against real Pydantic and SQLAlchemy
@@ -57,13 +63,14 @@ ephemres/
 ### Prerequisites
 1. **Python 3.11+** (`app.config` uses the stdlib `tomllib` module)
 2. **PostgreSQL 14+ with TimescaleDB**
-3. **Node.js 18+ and npm**
+3. **Node.js 20+ (LTS) and npm** (Vite 6 supports Node.js 18+, though production uses 20 LTS)
 4. **Linux with `/dev/shm`** (or any POSIX OS; FastStore gracefully falls back to system temporary directories if `/dev/shm` is unavailable)
 
 ### 3.1 Database Setup
-Connect to your local PostgreSQL instance and initialize the database:
+Connect to your local PostgreSQL instance and initialize the role and database matching `deploy/config.template.toml` (or set custom credentials in a local `config.toml`):
 ```sql
-CREATE DATABASE netmon;
+CREATE USER netmon_user WITH PASSWORD '<your_db_password>';
+CREATE DATABASE netmon OWNER netmon_user;
 \c netmon
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 ```
@@ -81,30 +88,31 @@ CREATE EXTENSION IF NOT EXISTS timescaledb;
    `requirements.lock` is what the servers install: the runtime packages (`uvicorn`, `httptools`, `uvloop`, `asyncpg`, and uvicorn's `click` and `h11`) pinned with their hashes. Installing it first means the tests run on the same files; a test fails when an installed version differs from the lock. `requirements-dev.txt` then adds the test tools (`pytest`, `anyio`). Regenerate the lock after changing `requirements.txt` (the command is in that file). Keep the environment limited to these: a stray legacy package (e.g. `fastapi`, `sqlalchemy`) would let an accidental import pass locally and fail in production.
 
 2. **Environment Configuration:**
-   Copy `.env.example` to `.env` and configure your credentials:
+   Copy `.env.example` to `.env` and configure your secrets (`config.toml` provides host, port, user, and database name defaults):
    ```bash
    cp .env.example .env
-   # Ensure EPHEMRES_DB_PASSWORD and database host/port match your PostgreSQL instance
+   # Set EPHEMRES_DB_PASSWORD (matching netmon_user above) and a random 32+ char EPHEMRES_SECRET_KEY
    ```
 
 3. **Run Native Database Migrations:**
    Apply database schema revisions directly using the native async migrator:
    ```bash
-   PYTHONPATH=. python3 -m app.core.migrator upgrade head
+   PYTHONPATH=.:.. python3 -m app.core.migrator upgrade head
    ```
 
 4. **Seed Default Admin User:**
    ```bash
-   PYTHONPATH=. python3 -m app.seed_admin
+   PYTHONPATH=.:.. python3 -m app.seed_admin
    ```
 
 5. **Start Development Server:**
    ```bash
-   uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+   PYTHONPATH=.:.. uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
    ```
+   *(Note: `watchfiles` is intentionally omitted from `requirements.txt`, so `--reload` uses Uvicorn's polling `StatReload` watcher.)*
 
 ### 3.3 In-RAM FastStore Cache
-FastStore requires **zero external daemons**. You do not need to install, start, or configure `redis-server`. FastStore automatically creates and manages its in-RAM SQLite WAL database in `/run/ephemres/ephemres_faststore_u<UID>_db0.sqlite3` (falling back to `/dev/shm`) with sub-microsecond access times.
+FastStore requires **zero external daemons**. You do not need to install, start, or configure `redis-server`. FastStore automatically creates and manages its in-RAM SQLite WAL database in `/run/ephemres/ephemres_faststore_u<UID>_db0.sqlite3` (falling back to `/dev/shm`) with sub-millisecond in-RAM access times.
 
 ### 3.4 Frontend Setup (Vue 3 / Vite)
 1. **Install Dependencies:**
@@ -119,7 +127,7 @@ FastStore requires **zero external daemons**. You do not need to install, start,
    ```
    The frontend will be available at `http://localhost:5173`. Vite proxies `/api` calls directly to `http://localhost:8000`.
 
-   The proxy passes the page's own `Host` on (`changeOrigin: false` in `frontend/vite.config.js`), as nginx does on a server. Keep it that way: since v3.3.6 the API refuses a `POST`, `PUT`, `PATCH` or `DELETE` whose `Origin` host is not the host the request was sent to (`cross_origin_write` in `app.core.asgi`), and with a rewritten host every change from the dev server, sign-in included, answers `403`. A development checkout reads `deploy/config.template.toml`, whose `allowed_origins` holds only a placeholder, so nothing else lets the dev server through. A front end you serve from some other address needs that address in `[api] allowed_origins`.
+   The proxy passes the page's own `Host` on (`changeOrigin: false` in `frontend/vite.config.js`), as nginx does on a server. Keep it that way: the API refuses any `POST`, `PUT`, `PATCH`, or `DELETE` whose `Origin` host is not the host the request was sent to (`SameOriginWritesMiddleware` in `app.core.asgi`), so a proxy rewriting `Host` causes state-changing requests (including sign-in) to return `403`. A development checkout reads `deploy/config.template.toml`, whose `allowed_origins` holds only a placeholder, so nothing else lets the dev server through. A front end you serve from some other address needs that address in `[api] allowed_origins`.
 
 ---
 
@@ -146,13 +154,14 @@ class EndpointCreate(SchemaModel):
 ### 4.2 Data Models & Queries (`app.core.orm`)
 Use `DeclarativeBase` (or `app.database.Base`) and `app.core.orm` query builders:
 ```python
-from app.core.orm import Boolean, DateTime, INET, Integer, Mapped, String, mapped_column, select
+from uuid import UUID
+from app.core.orm import Boolean, INET, Mapped, String, UUID as PG_UUID, mapped_column, select
 from app.database import Base
 
 class Endpoint(Base):
     __tablename__ = "endpoints"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
     hostname: Mapped[str] = mapped_column(String(255), nullable=False)
     ip_address: Mapped[str] = mapped_column(INET, unique=True, nullable=False)
     device_role: Mapped[str] = mapped_column(String(30), default="ACTIVE_HOST")
@@ -179,7 +188,7 @@ async def list_endpoints(db: AsyncSession = Depends(get_db)):
     return result.scalars().all()
 ```
 
-What the framework checks for every route, so a route does not have to (v3.3.6):
+Platform-wide guards enforced automatically on every route:
 * **NUL characters and wide integers.** A `%00` in the path or query string answers `400` before routing; a NUL in any body string, or an integer outside 64 bits on any field, is a `422`. PostgreSQL holds neither. A route that reads `request.query_params` itself (the shared filter does) is covered by the first rule.
 * **Bounds are still yours to declare.** Give every integer parameter that reaches SQL an upper bound (`Query(default=1, ge=1, le=2_000_000_000)`): a value inside 64 bits can still overflow once it is multiplied or bound to an `integer` column.
 * **Heavy read routes take a slot.** A route that aggregates a whole window of flow rows declares `dependencies=_HEAVY` (`routers/bandwidth.py`): at most a quarter of the worker's database pool runs such routes at once, and one that waits 20 s answers `503`. Add it to any new route of that weight.
@@ -219,14 +228,9 @@ Always verify that all tests pass before opening a Pull Request:
 ```
 All tests must pass with 0 failures. `pytest.ini` sets `pythonpath = .` and `testpaths = tests`; `tests/backend/test_no_removed_deps.py` fails if any source or test file imports a removed framework.
 
-The installer picks the newest Python it finds (3.14 first), so run the suite on that version as
-well as on the one you develop with before a release. Python 3.14 evaluates annotations lazily,
-and a difference there once left models without fields while every test passed on 3.12.
+The installer selects the newest supported Python available (3.14 first), so verify the test suite on Python 3.14 as well as your development version before a release. Because Python 3.14 evaluates annotations lazily (PEP 649), changes to model/schema metaclasses must always be tested against both 3.12 and 3.14.
 
-A test that seeds rows "N minutes ago" and then reads a window counted from the request's own
-clock must leave room for the minute to change in between: put the rows at least two minutes
-inside the window, not on its oldest minute (`_erp_flows` in
-`tests/integration/test_traffic_counts_and_names.py` says why).
+Tests that seed time-series rows relative to "N minutes ago" and then query a window anchored at request time should place rows at least two minutes inside the window (never on the oldest boundary minute) so a minute rollover between seeding and querying never drops the bucket.
 
 When you change the validator (`app.core.schema`) or the ORM (`app.core.orm`), also run the
 differential suite in [`devtools/differential`](../devtools/differential/README.md). It sends the

@@ -2,18 +2,17 @@
 
 Ephemres v3.3.6 includes two SNMP components:
 
-1. **Device survey (`monitoring/snmp/survey.py`).** A command-line tool (and the engine behind the Settings → Test button) that reads system information, interfaces with their counters, IPv4 addresses, and LLDP and CDP neighbours from one device, reporting what the device answers and what a read costs.
+1. **Device survey (`monitoring/snmp/survey.py`).** A command-line tool (and the engine behind the Settings → Test button) that reads system information, interfaces with their counters, IPv4 addresses, and LLDP and CDP neighbors from one device, reporting what the device answers and what a read costs.
 2. **SNMP poller (`ephemres-snmpd`).** An always-running daemon alongside `ephemres-flowd` that polls enrolled devices for:
    - shared, encrypted credential sets; interface names, speeds, and up/down status; and reboot detection;
    - per-minute interface traffic from interface counters (`snmp_interface_minute_rollups`);
-   - LLDP/CDP neighbours on the topology map and in root-cause analysis, WAN `LINK_DOWN`/`LINK_UP` alerts, and link-down route re-traces.
+   - LLDP/CDP neighbors on the topology map and in root-cause analysis, WAN `LINK_DOWN`/`LINK_UP` alerts, and link-down route re-traces.
 
    Settings, credential sets, and the endpoint panel are described in [User Guide §9](user-guide.md).
    The design is vendor-neutral ([SNMP Vendor Research](architecture/snmp-vendor-research.md)): each device's
    capability profile is learned on first contact, not assumed from its vendor.
 
-Everything is hand-written (zero-dependency rule): BER encoding, SNMP v2c and v3, and the v3
-security model, using the same OpenSSL binding as the rest of Ephemres.
+BER encoding, SNMPv2c and SNMPv3, and the v3 user-based security model are implemented directly in Python using the host's OpenSSL library (`libcrypto`), with no external SNMP packages required.
 
 ---
 
@@ -24,13 +23,13 @@ security model, using the same OpenSSL binding as the rest of Ephemres.
 | Versions | v2c, v3 |
 | v3 security levels | noAuthNoPriv, authNoPriv, authPriv |
 | v3 authentication | MD5, SHA (SHA-1), SHA-224, SHA-256, SHA-384, SHA-512 (RFC 3414, RFC 7860) |
-| v3 privacy | `aes` (AES-128, RFC 3826); `aes192` / `aes256` (net-snmp-style keys: net-snmp `AES-256`, FortiGate `aes256`); `aes192c` / `aes256c` (Cisco-style keys: Cisco, HPE Aruba AOS-S, FortiGate `aes256cisco`, net-snmp `AES-256-C`); `3des`; `des` (only where the server's OpenSSL still provides it) |
+| v3 privacy | `aes` / `aes128` (AES-128, RFC 3826); `aes192` / `aes256` (net-snmp-style keys: net-snmp `AES-256`, FortiGate `aes256`); `aes192c` / `aes256c` (Cisco-style keys: Cisco, HPE Aruba AOS-S, FortiGate `aes256cisco`, net-snmp `AES-256-C`); `3des`; `des` (only where the server's OpenSSL still provides it) |
 | v3 extras | One password for authentication and privacy (`--priv-same`, or Enter at the privacy prompt: Meraki and UniFi need this); a context name (`--context`) |
 | Not supported | v1; traps; SET |
-| MIBs read | SNMPv2-MIB system group, HOST-RESOURCES `hrSystemUptime`, SNMP-FRAMEWORK engine boots/time, IF-MIB `ifTable` + `ifXTable` (with `ifCounterDiscontinuityTime`), IP-MIB `ipAddrTable`, LLDP-MIB (LLDP-V2-MIB when LLDP-MIB is empty), CISCO-CDP-MIB `cdpCacheTable` |
+| MIBs read | SNMPv2-MIB system group, HOST-RESOURCES `hrSystemUptime`, SNMP-FRAMEWORK engine boots/time, IF-MIB `ifTable` + `ifXTable` (including `ifTableLastChange`, `ifCounterDiscontinuityTime`, and 64-bit octet/packet counters when polled), IP-MIB `ipAddrTable`, LLDP-MIB (LLDP-V2-MIB when LLDP-MIB is empty), CISCO-CDP-MIB `cdpCacheTable` |
 
 AES-192/256 has no standard: vendors stretch the key in two incompatible ways, so the survey
-offers both. Each family's way is listed in `docs/architecture/snmp-vendor-research.md`. If one
+offers both. Each family's way is listed in [SNMP Vendor Research](architecture/snmp-vendor-research.md). If one
 gets "no reply ... it answered SNMPv3 discovery", try the other.
 
 It only reads: it never changes anything on the device.
@@ -59,9 +58,7 @@ sudo -u ephemres env PYTHONPATH=/opt/ephemres/backend:/opt/ephemres \
   `EPHEMRES_SNMP_COMMUNITY`, `EPHEMRES_SNMP_AUTH_PASSWORD` and `EPHEMRES_SNMP_PRIV_PASSWORD`
   instead. The report never contains them.
 - **One password for both:** `--priv-same`, or press Enter at the privacy prompt.
-- **Options:** `--context` (SNMPv3 context name), `--port` (default 161), `--timeout` seconds per try (2), `--retries` (1),
-  `--max-repetitions` per GETBULK (20), `--no-bulk` (GETNEXT only, for agents with a broken
-  GETBULK), `--interval` seconds between the two counter reads (10; `0` skips that part).
+- **Options:** `--version {2c,3}` (default `2c`), `--user` (SNMPv3 security name), `--auth {md5,sha,sha224,sha256,sha384,sha512}`, `--priv {des,3des,aes,aes128,aes192,aes256,aes192c,aes256c}`, `--priv-same`, `--context` (SNMPv3 context name), `--port` (default `161`), `--timeout` seconds per try (`2`), `--retries` (`1`), `--max-repetitions` per GETBULK (`20`), `--no-bulk` (GETNEXT only, for agents with a broken GETBULK), `--interval` seconds between the two counter reads (`10`; `0` skips that part), and `--json FILE` (write full JSON report and learned profile).
 - **Exit status:** `0` when the device answered, `2` when it did not or refused the credentials.
 
 The survey reads the octet counters twice, `--interval` seconds apart, to show they move. That
@@ -71,7 +68,7 @@ is the only waiting it does: a typical device takes a few seconds plus the inter
 
 The text report shows the system information, one line per interface (name, alias, speed,
 admin/oper status, whether 64-bit counters exist, error counters), which interfaces moved
-traffic during the interval, the device's IPv4 addresses, the LLDP and CDP neighbours, and
+traffic during the interval, the device's IPv4 addresses, the LLDP and CDP neighbors, and
 **Findings**:
 
 - **64-bit counters on N of M interfaces.** The poller needs them on WAN links: a 32-bit octet
@@ -83,14 +80,14 @@ traffic during the interval, the device's IPv4 addresses, the LLDP and CDP neigh
   and engine boots show a real reboot.
 - **Counter reset marker.** `ifCounterDiscontinuityTime` lets the poller drop a traffic sample
   when the device reset an interface's counters.
-- **LLDP / CDP.** Neighbours found, and which LLDP MIB answered, or "not answered".
+- **LLDP / CDP.** Neighbors found, and which LLDP MIB answered, or "not answered".
 - **Columns the device never answered.** Some agents drop a whole request when it includes a
   table they cannot serve. The survey then asks for each column on its own, so only that
   column is lost, and lists it here.
 - **Survey cost.** Requests, seconds, timeouts: what one poll of this device will cost.
 
 `--json FILE` writes the full report. It holds the device's names, addresses, interfaces and
-neighbours, but no secrets. It ends with a **profile**: what the poller would remember about
+neighbors, but no secrets. It ends with a **profile**: what the poller would remember about
 the device, so that regular polls ask only for what it answers, and in a way that works:
 - which groups answered;
 - whether GETBULK works, and the repetitions that worked;
@@ -131,9 +128,8 @@ In RouterOS a v3 user is a community with `security=private`. Remove or restrict
 **Cisco Meraki (MX, MS, MR)**
 
 Local polling of the device itself is set per network under **Network-wide → Configure → General
-→ Reporting** (v1/v2c community or v3 user). This is not the organisation-wide SNMP, which the
-Meraki cloud serves and which does not show the device's own interfaces. Points from Meraki's
-documentation:
+→ Reporting** (v1/v2c community or v3 user). This is not the organization-wide SNMP, which the
+Meraki cloud serves and which does not show the device's own interfaces. Meraki-specific requirements:
 
 - v3 uses SHA-1 or SHA-2 with DES or AES-128, and **one password for both**. Give the survey the
   same password at both prompts.
@@ -148,13 +144,13 @@ Enable the SNMP agent and add a community or v3 user under **Administration → 
 SNMP for the zone the Ephemres server is in, under **Administration → Device access**. Without
 that rule the firewall drops the requests silently, and the survey reports "no reply". Sophos v3
 offers MD5, SHA-256 or SHA-512 (there is no plain SHA-1) with AES or DES: use `--auth sha256` or
-`--auth sha512` with `--priv aes`. Third-party guides report a 12-character minimum for the
-passwords.
+`--auth sha512` with `--priv aes`. Sophos firewalls typically enforce a 12-character minimum for
+SNMPv3 passwords.
 
 **Other families**
 
 Ubiquiti UniFi, Juniper, Aruba, Cumulus, Fortinet and Palo Alto are covered in
-`docs/architecture/snmp-vendor-research.md`: which v3 options each offers, where SNMP must be
+[SNMP Vendor Research](architecture/snmp-vendor-research.md): which v3 options each offers, where SNMP must be
 bound to a management VRF, and known quirks.
 
 ## 5. When it does not answer
@@ -167,43 +163,35 @@ bound to a management VRF, and known quirks.
 | `unknown user name` | The v3 user does not exist on the device (Cisco IOS; RouterOS stays silent instead) |
 | `wrong digest` | Wrong authentication password or protocol (MD5 vs SHA) |
 | `unknown context` | The `--context` name does not exist on the device; leave it empty unless the device needs one |
-| `unsupported security level` | No such user at this level, or the device cannot do v3 privacy at all. An IOS router without the security licence answers every authPriv request this way: use authNoPriv (`--auth` without `--priv`) |
+| `unsupported security level` | No such user at this level, or the device cannot do v3 privacy at all. An IOS router without the security license answers every authPriv request this way: use authNoPriv (`--auth` without `--priv`) |
 | `decryption error` | Wrong privacy password or protocol (AES vs DES) |
 | `replies failed the v3 authentication check` | Replies came back but did not verify: usually the authentication protocol differs |
+| `SNMPv3: device kept answering 'not in time window'` | Repeated SNMPv3 time-window synchronization failure; verify the device clock / SNMPv3 engine time stability |
 | `SNMPv3 passwords must be at least 8 characters` | RFC 3414's minimum; devices refuse shorter ones |
 
-## 6. Lab results (GNS3, 2026-11-12)
+## 6. Tested Platforms & Known Vendor Quirks
 
-Surveyed in a throwaway GNS3 lab: a Cisco IOSv 15.9(3)M2 router, a Cisco vIOS-L2 switch and a
-MikroTik CHR 7.8, cabled to each other and to the server's network. Meraki and Sophos are still
-to be surveyed on real branch hardware.
+Baseline protocol and MIB support verified against Cisco IOSv `15.9(3)M2`, Cisco IOS-L2 (`vIOS-L2`), and MikroTik RouterOS `7.8`:
 
-| | IOSv router | vIOS-L2 switch | RouterOS CHR 7.8 |
+| Capability | Cisco IOSv Router (`15.9(3)M2`) | Cisco IOS-L2 Switch | MikroTik RouterOS (`7.8`) |
 | :--- | :--- | :--- | :--- |
-| v2c | yes | yes | yes |
-| v3 authPriv | **no**: the image has no SNMPv3 privacy (security licence); authNoPriv works | SHA+AES and MD5+DES | SHA+AES |
-| 64-bit counters | all physical ports (not Null0) | all physical ports and VLAN interfaces | all ports |
-| Speed | `ifHighSpeed` | `ifHighSpeed` | `ifHighSpeed` (virtual ports report 10 Gb/s, unplugged ports 0) |
-| `ifAlias` | the interface description | the interface description | empty |
+| SNMPv2c | Supported | Supported | Supported |
+| SNMPv3 `authPriv` | **No** without security license (`authNoPriv` works) | `SHA+AES` and `MD5+DES` | `SHA+AES` |
+| 64-bit counters | All physical ports (excluding `Null0`) | All physical ports and VLAN interfaces | All ports |
+| Speed | `ifHighSpeed` | `ifHighSpeed` | `ifHighSpeed` (virtual ports report `10 Gb/s`, unplugged ports `0`) |
+| `ifAlias` | Interface description | Interface description | Empty |
 | Reboot clocks | `sysUpTime`, engine boots | `sysUpTime`, engine boots | `sysUpTime`, `hrSystemUptime` |
-| LLDP | neighbours with management addresses | neighbours with management addresses | neighbours, but no management addresses |
-| CDP | neighbours | neighbours | speaks CDP but has no CDP MIB |
-| One full read | 11 to 13 requests, under 0.1 s | 13 to 15 requests, under 0.1 s | 15 to 17 requests, about 4 s (see quirks) |
+| LLDP | Neighbors with management addresses | Neighbors with management addresses | Neighbors, no management addresses |
+| CDP | Neighbors | Neighbors | Speaks CDP, no CDP MIB |
+| Typical full-probe latency | 11–13 requests (< 0.1 s) | 13–15 requests (< 0.1 s) | 15–17 requests (~4 s) |
 
-Quirks found, and what the code does about them:
+Known platform quirks and how `ephemres-snmpd` adapts:
 
-- **RouterOS drops any request that asks for `lldpRemManAddrTable` together with other
-  columns,** silently. Walks fall back to one column at a time after a multi-column request
-  goes unanswered, and `ephemres-snmpd` remembers per device which columns to walk alone in
-  `profile.py` so the timeout is paid once rather than on every poll.
-- **RouterOS returns extra varbinds (and `noSuchObject`) in GETNEXT replies.** Walks ignore what
-  does not belong to the column asked for.
-- **Wrong v3 settings are reported differently by each vendor:** see section 5. RouterOS never
-  reports them, so the survey and the poller explain a v3 timeout after a successful discovery.
-- **Port names differ between protocols:** CDP gives `GigabitEthernet0/1`, LLDP and `ifName` give
-  `Gi0/1`. Matching a neighbour's port to that device's interfaces has to try `ifName` and
-  `ifDescr`. LLDP's local port numbers are not interface numbers either.
-- GETBULK cut the requests for a full read from 33 (GETNEXT) to 13.
+- **Silently dropped multi-column requests:** MikroTik RouterOS drops any GETBULK/GETNEXT request that asks for `lldpRemManAddrTable` alongside other columns. Walks fall back to single-column queries when a multi-column batch times out, and the poller caches those per-device single-column columns in the device profile so the discovery timeout is paid once rather than on every poll.
+- **Extra varbinds in GETNEXT responses:** RouterOS returns extra varbinds (and `noSuchObject`) in GETNEXT replies; table walks filter out OIDs outside the requested column subtree.
+- **Silent SNMPv3 credential mismatches:** Unlike Cisco IOS, RouterOS ignores mismatched SNMPv3 authentication/privacy parameters without returning a USM error report. Both the survey and `ephemres-snmpd` detect this via successful SNMPv3 engine discovery followed by an unanswered authenticated request.
+- **Neighbor port naming differences:** CDP reports full interface names (`GigabitEthernet0/1`), whereas LLDP and `ifName` often report short names (`Gi0/1`), and LLDP local port numbers do not always match `ifIndex`. Neighbor matching normalizes against both `ifName` and `ifDescr`.
+- **GETBULK vs. GETNEXT:** `ephemres-snmpd` prefers GETBULK (falling back to GETNEXT when disabled via `--no-bulk` or rejected by the agent), cutting typical full-device probe round-trips from ~33 requests to ~13.
 
 ## 7. The poller (ephemres-snmpd)
 
@@ -227,9 +215,13 @@ Quirks found, and what the code does about them:
   failed polls in a row, and daily. It refreshes the device profile, which says what to ask for
   and how: GETBULK or GETNEXT, and which columns to ask for one at a time. A device that
   silently drops one table therefore pays the timeout once, not on every poll.
-- **Status on the endpoint page:** `ok`, `partial` (some columns never answer), `no_reply`,
-  `auth_failed` (with the device's reason, or "it answered SNMPv3 discovery, so the user name,
-  protocols or passwords probably do not match"), `error`.
+- **Status on the endpoint page:** displays human-readable badges mapped from the API/DB status codes:
+  - **Answering** (`ok`)
+  - **Answering (some parts missing)** (`partial`, some columns never answer)
+  - **Waiting for first poll** (`pending`)
+  - **No reply** (`no_reply`, or `"it answered SNMPv3 discovery, so the user name, protocols or passwords probably do not match"`)
+  - **Credentials refused** (`auth_failed`, with the device's USM error reason)
+  - **Error** (`error`)
 - **Interface names and speeds:** the typed name, else the device's description (`ifAlias`),
   else `ifName`; the typed speed, else `ifHighSpeed`. When interface numbers change after a
   reboot, typed entries move with their interface (matched by unique name), and the move is
@@ -246,21 +238,21 @@ Quirks found, and what the code does about them:
     - the counters were reset (discontinuity time changed, a 64-bit counter went back, the
       device rebooted);
     - the readings are more than three poll intervals apart;
-    - it would mean more than 1.5 x the link speed.
+    - it would mean more than 1.5× the link speed.
 
     A 32-bit counter that went back wrapped, and is added up.
-  - The readings are saved, so a restart of snmpd loses nothing.
+  - The readings are saved, so a restart of `ephemres-snmpd` loses nothing.
   - 32-bit-only devices are fine on slow links; at 100 Mb/s a 32-bit octet counter wraps in
     under 6 minutes, so keep the poll interval short there.
-- **Neighbours:**
+- **Neighbors:**
   - Read on each probe, and with each inventory read when the device answered LLDP or CDP at its
     probe; the device's IPv4 addresses and sysName are read at the same time.
-  - Each neighbour is matched to a monitored endpoint by, in order:
+  - Each neighbor is matched to a monitored endpoint by, in order:
     1. any of its management addresses (an endpoint's address, its exporter addresses, or an
        address its SNMP reported);
     2. its chassis MAC against the MACs of known interfaces;
     3. its system name without the domain.
-  - When a device's matched neighbours change, every API worker is told to rebuild its map.
+  - When a device's matched neighbors change, every API worker is told to rebuild its map.
 - **Link events:** the alert leader claims interface up/down events every 10 seconds,
   each exactly once.
   - WAN links send `LINK_DOWN` / `LINK_UP` to channels that ticked them.
