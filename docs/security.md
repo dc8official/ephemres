@@ -11,7 +11,7 @@
 The **Ephemres Network Monitoring Platform** is engineered for mission-critical enterprise environments. Because network monitoring systems frequently reside inside privileged network segments (Management VLANs, NOC subnets, or Cloud VPCs with access to core infrastructure), Ephemres is designed under a **Zero-Trust, Defense-in-Depth** security philosophy:
 
 1. **No Outbound Trust:** Outbound telemetry and alerting calls to the public internet are intercepted at the socket level to eliminate Server-Side Request Forgery (SSRF) and DNS rebinding risks.
-2. **Zero Plaintext Secrets at Rest:** All third-party integration credentials (webhook URLs, SMTP passwords, custom authorization headers) are encrypted at rest using AES-256-GCM.
+2. **Zero Plaintext Secrets at Rest:** All third-party integration and SNMP credentials (webhook URLs, SMTP passwords, custom authorization headers, SNMP communities, and SNMPv3 auth/priv passwords) are encrypted at rest using AES-256-GCM.
 3. **Strict Ingress Isolation:** Internal database and cache services bind strictly to loopback interfaces; API gateways enforce reverse-proxy trust validation.
 4. **Least-Privilege Execution:** Daemons execute under an unprivileged system service user with fine-grained Linux capabilities (`CAP_NET_RAW`), completely avoiding `root` execution.
 5. **Bounded Cardinality Defense:** Ingested flow metrics undergo ephemeral port normalization, packets from unenrolled exporters are dropped before parsing, and flows held in memory are capped, to prevent resource exhaustion attacks.
@@ -22,9 +22,9 @@ The **Ephemres Network Monitoring Platform** is engineered for mission-critical 
 
 | Version | Release Type | Security Support Status | Recommended Action |
 | :--- | :--- | :--- | :--- |
-| **v3.3.6** | Traffic, SNMP & Hardening Release | **Active / Current Standard** | Current production standard: rebuilt Traffic page, sFlow and SNMP polling, sites, tags and the shared filter, per-account sessions, and the first-phase review fixes (same-origin writes, bounded flow records, Content-Security-Policy). |
+| **v3.3.6** | Traffic, SNMP & Hardening Release | **Active / Current Standard** | Current production standard: rebuilt Traffic page, sFlow and SNMP polling, sites, tags and the shared filter, per-account sessions, same-origin write enforcement, bounded flow records, and Content-Security-Policy hardening. |
 | **v3.3.5** | Feature, Telemetry & Route Augmentation Release | **Supported (Production Ready)** | Supported production release with Traffic Analytics, Per-Cycle Probe History, WAN Edge Totals, and NetFlow Route Augmentation; upgrading to `v3.3.6` is recommended. |
-| **v3.3.2.v** | Vertical Integration Release | **Supported (Production Ready)** | Supported zero-dependency native core release; upgrading to `v3.3.6` is recommended, though `v3.3.2.v` remains safe and supported in production. |
+| **v3.3.2v** | Vertical Integration Release | **Supported (Production Ready)** | Supported zero-dependency native core release; upgrading to `v3.3.6` is recommended, though `v3.3.2v` remains safe and supported in production. |
 | **v3.3.0** | Enterprise LTS Release | **Supported (Long-Term Support / LTS)** | Supported long-term maintenance track with Flow Exporter & Interface Telemetry. |
 | **v3.1.35s** | Legacy Release | **Unsupported / End of Support** | No longer supported; upgrade to `v3.3.0` (LTS) or the newest release (`v3.3.6`). |
 | **v3.3.1n** | Transitional Rebranding Release | **Unsupported / Superseded** | Transitional rebranding branch; upgrade directly to `v3.3.6`. |
@@ -70,37 +70,36 @@ The **Ephemres Network Monitoring Platform** is engineered for mission-critical 
 | **PostgreSQL / TimescaleDB** | `5432` | `127.0.0.1` (Loopback Only) | Internal database. Protected by strong randomized password; strictly loopback bound. |
 | **FastStore IPC** | `/run/ephemres/ephemres_faststore_*.sqlite3` (`/dev/shm` fallback) | UNIX Filesystem | In-memory SQLite store (`0600 ephemres:ephemres`, no TCP port exposed) for live events between processes (when Performance Mode is on) and flowd's exporter discovery and interface lists. Sessions and sign-in lockouts are kept in PostgreSQL (`user_sessions`, `auth_login_failures`). Flows never pass through it. |
 | **ICMP Ping Probes** | ICMP | Outbound | Low-frequency health probes (default 60s cycle budget). |
-| **Outbound Webhooks / Email** | `443` / `587` | Outbound Egress | Outbound notifications to Teams, Discord, Slack, and SMTP gateways. Protected by `AsyncHttpClient` SSRF guard. |
+| **Outbound Webhooks / Email** | `443` / `587` | Outbound Egress | Outbound notifications to Teams, Discord, Slack, and SMTP gateways. Protected by `SSRFSafeHttpClient` SSRF guard. |
 
 ---
 
 ## 4. Outbound Egress & Zero-Trust SSRF Protection (CWE-918)
 
-Ephemres incorporates **Zero-Trust Socket-Level SSRF Protection** (`SSRFSafeBackend`) and **Pre-Resolved Socket DNS Pinning** (`synthetic.py`), replacing traditional pre-flight hostname checks with kernel-boundary connection verification.
+Ephemres incorporates **Zero-Trust Socket-Level SSRF Protection** (`SSRFSafeBackend` / `SSRFSafeHttpClient`) in `app.core.http_client`, replacing traditional pre-flight hostname checks with kernel-boundary connection verification. *(The auxiliary `monitoring/synthetic.py` probe helper uses the same pre-resolved IP validation primitives.)*
 
 ### A. The Threat: Time-of-Check to Time-of-Use (TOCTOU) DNS Rebinding
 In standard application architectures, validating a URL before making an HTTP request leaves an exploitable window: an attacker configures a domain with a 0-second TTL that returns a public IP during pre-flight validation, but rebinds to `169.254.169.254` (cloud metadata) or `127.0.0.1` when the HTTP client establishes its TCP connection.
 
 ### B. The Defense: Millisecond-Level Socket Interception & Socket DNS Pinning
-Ephemres implements a native zero-dependency HTTP/1.1 client (`app.core.http_client.AsyncHttpClient`) paired with pre-connect DNS resolution and IP validation (`validate_outbound_url` / `is_ip_safe`) that intercepts all outbound webhook and alert dispatch requests at the socket layer **before** `asyncio.open_connection()` is invoked:
+Ephemres implements a native HTTP/1.1 client (`app.core.http_client.SSRFSafeHttpClient`) paired with pre-connect DNS resolution and IP validation (`validate_outbound_url` / `validate_outbound_url_async` / `_validate_resolved_ip`) that intercepts all outbound webhook and alert dispatch requests at the socket layer **before** `asyncio.open_connection()` is invoked:
 
-1. **Connection-Time Resolution & Pinning:** Performs an asynchronous DNS resolution immediately prior to opening sockets, and pins physical connections directly to the resolved IP.
-2. **Strict IP Enforcement:** Evaluates all returned addresses against the global routable IP specification:
-   - **RFC 1918 Private Subnets:** `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` are rejected for generic webhooks. *(Note: Permitted specifically for `EMAIL_SMTP` channels to support internal corporate relays, and synthetic probes targeting internal corporate appliances).*
-   - **RFC 6598 Carrier-Grade NAT (CGNAT):** `100.64.0.0/10` is explicitly blocked to protect internal Kubernetes pod networks, AWS VPC CNI overlays, and Tailscale/WireGuard meshes.
+1. **Connection-Time Resolution & Pinning:** Performs asynchronous DNS resolution immediately prior to opening sockets, and pins physical connections directly to the resolved IP.
+2. **Strict IP Enforcement:** Evaluates all returned addresses (including NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, and IPv4-mapped IPv6 `::ffff:0:0/96` unwrapped targets) against global routability rules:
+   - **RFC 1918 Private Subnets:** `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` are rejected for webhooks by default *(permitted for `EMAIL_SMTP` to support internal corporate relays, and optionally for webhooks when `EPHEMRES_ALLOW_PRIVATE_WEBHOOKS=true` is explicitly configured in the host environment)*.
+   - **RFC 6598 Carrier-Grade NAT (CGNAT):** `100.64.0.0/10` is blocked by default for webhooks (follows the same `EMAIL_SMTP` / `EPHEMRES_ALLOW_PRIVATE_WEBHOOKS` policy).
    - **Loopback & Localhost:** `127.0.0.0/8` and `::1/128` are rejected for outbound webhooks (permitted for `EMAIL_SMTP` when targeting a local MTA relay).
-   - **Cloud Metadata Services:** `169.254.169.254` (AWS/GCP/Azure link-local metadata) and `fd00:ec2::254` (AWS IPv6 metadata) are **strictly and unconditionally rejected across all channels, including SMTP**.
-   - **IPv4-Mapped IPv6:** Encodings such as `::ffff:127.0.0.1` or `::ffff:100.64.0.1` are unmapped and strictly evaluated.
-   - **Unix Sockets:** Direct Unix domain socket connections (`connect_unix_socket`) are completely disabled.
+   - **Link-Local, Cloud Metadata, Multicast & Reserved:** `169.254.0.0/16` (including `169.254.169.254`), `fe80::/10`, `fd00:ec2::254`, multicast, and unspecified/reserved ranges are **strictly and unconditionally rejected across all channels, including SMTP and even when `EPHEMRES_ALLOW_PRIVATE_WEBHOOKS=true` is set**.
+   - **Unix Sockets:** Direct Unix domain socket connections are completely disabled.
 3. **Immediate Kernel Abort:** If an address resolves to a forbidden or private range, the TCP connection is aborted before sending a single HTTP byte, rendering DNS rebinding attacks physically impossible.
-4. **Redirect Lockdown:** All outbound HTTP clients enforce `follow_redirects=False`. Third-party endpoints cannot bounce requests into internal networks using HTTP 301/302 redirects.
+4. **Protocol, Redirect & Payload Lockdown:** Enforces TLS 1.2+ for HTTPS targets, `follow_redirects=False` (preventing HTTP 301/302 bounces into internal networks), and bounded response reads (1 MiB max body, 64 KiB / 100-line max headers).
 
 ---
 
 ## 5. Cryptographic Architecture & Secrets Governance
 
 ### A. AES-256-GCM Encryption at Rest
-All sensitive configuration attributes stored in PostgreSQL (webhook URLs, SMTP passwords, custom authorization headers) are encrypted at rest using **AES-256-GCM** (Galois/Counter Mode) authenticated encryption:
+All sensitive configuration attributes stored in PostgreSQL (webhook URLs, SMTP passwords, custom authorization headers, SNMP communities, and SNMPv3 auth/priv passwords) are encrypted at rest using **AES-256-GCM** (Galois/Counter Mode) authenticated encryption:
 * **Key Derivation:** Master keys are derived using **HKDF-SHA256** (RFC 5869) with a domain-separated salt (`ephemres-alert-crypto-salt-v1`, with transparent fallback decryption for legacy `lnmp-alert-crypto-salt-v1` payloads).
 * **Random Initialization Vectors:** Every encrypted value receives a cryptographically secure, unique 12-byte random IV (`os.urandom(12)`).
 * **Cryptographic Tamper Resistance:** Decryption strictly validates the 16-byte GCM authentication tag. Any tampering or bit-flipping in the database raises an immediate authentication failure.
@@ -133,7 +132,7 @@ When an authenticated administrator views alert channels (`GET /api/v1/alerts/ch
 
 ### A. JWT in Secure HttpOnly Cookies
 * **XSS Defense:** Authentication tokens are stored inside browser `HttpOnly`, `SameSite=Lax`, and `Secure` (in HTTPS production) cookies. Malicious client-side JavaScript cannot read session tokens.
-* **Writes Only From the Server's Own Page (v3.3.6):** A cookie travels with any request a browser makes, whichever page asked for it. `ephemres-api` therefore refuses, with `403` and before any handler runs, a `POST`, `PUT`, `PATCH` or `DELETE` under `/api/` whose `Origin` header names another host than the one the request was sent to (`SameOriginWritesMiddleware` in `app.core.asgi`). Hosts are compared without port or scheme, because Nginx passes `Host $host`; origins listed in `[api] allowed_origins` also pass. A request with no `Origin` (a script, `curl`, the deploy tools) passes unless the browser marks it `Sec-Fetch-Site: cross-site` or `same-site`. `SameSite=Lax` alone did not cover a sibling subdomain or an old browser: in the November 2026 review a form on another site, posting `text/plain`, created an admin account. Each refusal is logged with the origin and the path.
+* **Writes Only From the Server's Own Page (v3.3.6):** A cookie travels with any request a browser makes, whichever page asked for it. `ephemres-api` therefore refuses, with `403` and before any handler runs, a `POST`, `PUT`, `PATCH` or `DELETE` under `/api/` whose `Origin` header names another host than the one the request was sent to (`SameOriginWritesMiddleware` in `app.core.asgi`). Hosts are compared without port or scheme, because Nginx passes `Host $host`; origins listed in `[api] allowed_origins` also pass. A request with no `Origin` (a script, `curl`, the deploy tools) passes unless the browser marks it `Sec-Fetch-Site: cross-site` or `same-site`. `SameSite=Lax` alone does not protect against a sibling subdomain or older browsers submitting a cross-origin `text/plain` form. Each refusal is logged with the origin and the path.
 * **Cryptographic JTI Enforcement:** Every issued token carries a cryptographically unique 32-character hex `jti` (JWT ID, generated via `secrets.token_hex(16)`). Tokens lacking a valid `jti` claim are rejected immediately.
 * **Session Lifetime (v3.3.6):** A session ends after the account's own idle timeout (`users.session_idle_minutes`: admin 15, 30 or 60 minutes; viewer 30 minutes to 4 hours), counted from the last real interaction reported through `POST /auth/activity`. Polling and the live-event stream don't count, so an unattended screen still times out. Admin sessions also end 12 hours after sign-in whatever the activity. Tokens and cookies last until that absolute end plus one hour (viewers: a 7-day backstop plus one hour); the session row in PostgreSQL, not the token, decides. A user can call `/auth/activity` from a script to stay signed in; that is accepted, since they could equally keep clicking. The global `session_timeout` setting is no longer used.
 
@@ -145,7 +144,7 @@ In production, `ephemres-api` runs with multiple Uvicorn workers (`--workers 2`)
 * **Session List for Admins:** Admins can list an account's live sessions (address and browser recorded at sign-in) and end one or all of them; both are audited. The token id never leaves the server, and an admin's own current session can't be ended there.
 * **Why a Session Ended:** Each ended session leaves a row in `ended_sessions` (reason, kept 8 days), and the `401` for its token carries `X-Session-End-Reason`, so users see "signed in on another device" instead of an unexplained sign-out.
 * **Instantaneous Session Revocation:** Changing an account password, an admin reset, disabling or re-roling an account, or clicking "Sign Out Everywhere" deletes its session records from the shared store, so the next request on any worker is rejected.
-* **Forced Initial Password Reset (API-enforced):** Accounts flagged `must_change_password` (new users, admin resets, the installer's admin, upgrade resets) get `403 Password change required` on every API route except `POST /api/v1/auth/change-password`, which always requires the current (temporary) password.
+* **Forced Initial Password Reset (API-enforced):** Accounts flagged `must_change_password` (new users, admin resets, the installer's admin, upgrade resets) receive `403` (`"Password change required before using Ephemres."`) on every authenticated API route except `POST /api/v1/auth/change-password` (which always requires the current/temporary password), `POST /api/v1/auth/activity`, and `POST /api/v1/auth/logout`.
 * **No Default Admin Password:** `deploy/install.sh` generates a random initial admin password, prints it once and stores only its scrypt hash. `deploy/upgrade.sh` replaces an `admin` password still equal to an earlier installer default (`admin`, or the old env file's `DEFAULT_ADMIN_PASSWORD`) with a random temporary one in the root-only `/opt/ephemres/admin_password_reset.txt`, and removes `DEFAULT_ADMIN_PASSWORD` from the env files.
 
 ### C. Password Hashing
@@ -163,7 +162,7 @@ When determining the client's real IP address for audit logs and security polici
 ::1/128     (IPv6 Loopback)
 ```
 * Ephemres will **only** parse `X-Forwarded-For` or `X-Real-IP` headers if the direct TCP peer connection originates from a trusted local proxy (Nginx).
-* Direct external requests attempting to spoof `X-Forwarded-For: 127.0.0.1` are rejected, preventing bypass of brute-force shields and IP audit spoofing.
+* Direct external requests attempting to spoof `X-Forwarded-For: 127.0.0.1` have their forwarded headers ignored and are attributed to the direct TCP peer IP, preventing bypass of brute-force shields and IP audit spoofing.
 
 ### B. IP-Scoped Brute-Force Lockouts
 * **Threshold:** After `lockout_threshold` failed attempts (default 5; **Admin Settings → Users & access → Sign-in protection**) the `IP:username` pair is locked for 15 minutes. The failure counter resets after 30 minutes without further failures.
@@ -192,7 +191,7 @@ When determining the client's real IP address for audit logs and security polici
 
 ### D. Zero-Dependency Binary PDF Emitter (`app.core.pdf`)
 Ephemres eliminates external HTML-to-PDF rendering engines (`WeasyPrint`, `wkhtmltopdf`, headless browsers) and their associated Local File Inclusion (LFI) / SSRF attack surface.
-* Executive SLA reports are compiled directly into raw **PDF 1.4 binary streams** in memory using `app.core.pdf`.
+* Executive SLA reports are compiled directly into raw **PDF 1.5 binary streams** in memory using `app.core.pdf`.
 * Organization logos are accepted only as PNG or JPEG data URIs (the declared type and the file's magic bytes must match) and embedded directly as native PDF `/Subtype /Image` XObjects.
 * Resource loading during report generation (`app.core.pdf`) allows `data:` URIs, plus local files only inside `backend/app/templates/reports/` and `frontend/src/assets/`; `http`, `https`, `ftp`, and any other scheme are refused, as is any path outside those two directories.
 
@@ -201,16 +200,16 @@ Every generated PDF byte stream is hashed prior to transmission:
 * **SHA-256 Digest Header**: The HTTP response attaches an `X-Report-SHA256` header containing the hex-encoded SHA-256 digest of the exact PDF payload so auditors can verify document authenticity and detect post-export tampering.
 
 ### F. Values No Database Column Holds (v3.3.6)
-PostgreSQL text holds no NUL character and no integer wider than 64 bits. Requests carrying either used to reach the database and come back as a `500`.
+PostgreSQL text columns cannot store NUL bytes and integer columns are bounded to signed 64-bit values; Ephemres validates and rejects invalid values at the HTTP boundary before reaching the database:
 * A NUL character (`%00`) in the path or the query string answers `400` before routing, whichever route it was meant for. This matters for the shared filter (`site`, `location`, `tag`, `type`, `q`), which routes read from the query string directly.
 * In a JSON body a NUL in any string, including strings inside lists and objects, is a `422` on its field. So is an integer outside the 64-bit range on any field.
 * Paging values are bounded (`page` and `offset` up to 2,000,000,000; `interface_idx` up to 2,147,483,647).
 
 ### G. Flow Records From the Network (v3.3.6)
 Flow export is unauthenticated UDP, so `ephemres-flowd` treats every record as untrusted even from a registered exporter.
-* **Impossible values are left out.** A record whose bytes or packets exceed 2^50, whose protocol exceeds 255 or whose port exceeds 65535 is dropped at intake, counted and logged at most once a minute. Before, one such record made every later write fail until flowd was restarted.
-* **A refused row costs only itself.** If the database still refuses a write for a value in it, the batch is written again in pieces and only the refused rows are dropped, each logged. A database that is unreachable keeps everything for the next flush, as before.
-* **The exporter's clock is not trusted.** The export packet carries the exporter's clock at sending. When it is more than 2 minutes from the arrival time, the flow's times are moved by the difference; a start still in the future or over a day old is stored at arrival. A router with a wrong clock, or a forged timestamp, can no longer place traffic years away or create a storage chunk per far date.
+* **Impossible values are left out.** A record whose bytes or packets exceed 2^50, whose protocol exceeds 255 or whose port exceeds 65535 is dropped at intake, preventing malformed datagrams from poisoning flush batches, and is counted and logged at most once a minute.
+* **A refused row costs only itself.** If the database refuses a write for a value in a batch, the batch is written again row by row and only the refused rows are dropped and logged. If the database is unreachable, the whole batch is retained in memory for the next flush.
+* **The exporter's clock is not trusted.** The export packet carries the exporter's clock at sending. When it is more than 2 minutes from the arrival time, the flow's times are moved by the difference; a start still in the future or over a day old is stored at arrival. A router with a wrong clock or forged timestamp cannot place traffic years away or create a storage chunk per far date.
 * **The sampling multiplier is bounded** (1 to 1,000,000), since every unsampled flow's bytes are multiplied by it.
 
 ---
@@ -230,10 +229,10 @@ Flow export is unauthenticated UDP, so `ephemres-flowd` treats every record as u
   | `ephemres-engine` | `CAP_NET_RAW` | `CAP_NET_RAW` |
   | `ephemres-flowd` | `CAP_NET_RAW`, `CAP_NET_BIND_SERVICE` | `CAP_NET_RAW`, `CAP_NET_BIND_SERVICE` |
   | `ephemres-snmpd` | none | empty (`CapabilityBoundingSet=` + `NoNewPrivileges=yes`) |
-  | `ephemres-api` | `CAP_NET_RAW` | not restricted: the flowd `sudo` rule in §9A needs `CAP_SETUID`/`CAP_SETGID` |
+  | `ephemres-api` | `CAP_NET_RAW` | not restricted: the flowd `sudo` rule in §9.A needs `CAP_SETUID`/`CAP_SETGID` |
 
 * `deploy/install.sh` and `deploy/upgrade.sh` set a file capability only on the dedicated `traceroute` binary (`setcap cap_net_raw+ep "$(command -v traceroute)"`), used as a fallback when in-process raw-socket tracing is unavailable.
-* Releases before this change also ran `setcap cap_net_raw+ep` on the resolved virtualenv interpreter. That interpreter is the system-wide Python (for example `/usr/bin/python3.12`), so the capability applied to every Python process on the host. `deploy/upgrade.sh` now removes it when it is exactly `cap_net_raw` (the value the installer set) and leaves any other file capabilities untouched.
+* Earlier releases (pre-v3.3.6) also ran `setcap cap_net_raw+ep` on the resolved virtualenv interpreter, which resolved to the system-wide Python (for example `/usr/bin/python3.12`) and granted the capability to every Python process on the host. `deploy/upgrade.sh` removes `cap_net_raw` when it is the exact file capability on that interpreter while leaving any unrelated capabilities untouched.
 
 ### C. Systemd Service Isolation
 The production unit files (`deploy/ephemres-api.service`, `deploy/ephemres-engine.service`, `deploy/ephemres-flowd.service`, and `deploy/ephemres-snmpd.service`) currently apply:
@@ -265,15 +264,19 @@ Ephemres enforces a strict, two-tier role architecture (`ADMIN` and `VIEWER`), s
 
 | Resource / Action | Unauthenticated | Viewer (`VIEWER`) | Administrator (`ADMIN`) |
 | :--- | :--- | :--- | :--- |
-| **View Dashboard & Telemetry** | ❌ (Redirect Login) | ✅ | ✅ |
-| **Inspect Topology Map** | ❌ | ✅ | ✅ |
-| **Export Telemetry CSV** | ❌ | ✅ | ✅ |
-| **Create / Modify Endpoints** | ❌ | ❌ | ✅ |
-| **Configure Alert Channels** | ❌ | ❌ | ✅ |
-| **Send Diagnostic Test Alerts** | ❌ | ❌ | ✅ |
-| **View Alert Delivery Audit Logs** | ❌ | ❌ | ✅ |
-| **User & Account Management** | ❌ | ❌ | ✅ |
-| **System Settings Modification** | ❌ | ❌ | ✅ |
+| **View Dashboard & Endpoint Telemetry** | ❌ (`401` API / Redirect Login) | ✅ | ✅ |
+| **Inspect Topology Map** | ❌ (`401`) | ✅ | ✅ |
+| **View Bandwidth, Flow & WAN Link Analytics (`/bandwidth/*` GET)** | ❌ (`401`) | ✅ | ✅ |
+| **View Endpoint SNMP Status, Interfaces & Neighbors (`/snmp/endpoints/{id}`)** | ❌ (`401`) | ✅ | ✅ |
+| **Export Telemetry CSV & Generate PDF Reports (`/reports/pdf`)** | ❌ (`401`) | ✅ | ✅ |
+| **Read Runtime Settings & Organization Branding (`GET /settings*`)** | ❌ (`401`) | ✅ | ✅ |
+| **Create, Modify, Bulk-Update, Rename & Delete Endpoints** | ❌ (`401`) | ❌ (`403`) | ✅ |
+| **Pin Normal Routes & Trigger Topology Discovery / Rebuild** | ❌ (`401`) | ❌ (`403`) | ✅ |
+| **Enroll / Link Flow Exporters & Configure Interfaces** | ❌ (`401`) | ❌ (`403`) | ✅ |
+| **Manage SNMP Credentials, Run Test Survey & Trigger Probe** | ❌ (`401`) | ❌ (`403`) | ✅ |
+| **Configure Alert Channels, Send Tests & View Delivery Logs** | ❌ (`401`) | ❌ (`403`) | ✅ |
+| **User & Account Governance & Live Session Revocation (`/users/*`)** | ❌ (`401`) | ❌ (`403`) | ✅ |
+| **Modify System Settings, Organization Branding & Flow Preflight** | ❌ (`401`) | ❌ (`403`) | ✅ |
 
 ---
 

@@ -1,9 +1,9 @@
 # Differential tests: the core against Pydantic and SQLAlchemy
 
 Ephemres runs on its own hand-written framework, validator and ORM (`backend/app/core/`), which
-imitate FastAPI, Pydantic and SQLAlchemy. Nobody else tests that code, so these tests borrow the
-real libraries as reviewers: the same input goes through the core and through the library, and
-the answers must match. Known, deliberate differences are listed in the tests with their reasons.
+imitate FastAPI, Pydantic and SQLAlchemy. Because these core engines are maintained in-tree, this
+suite uses the upstream libraries as differential oracles: identical inputs are evaluated by both
+implementations and the answers must match. Known, deliberate differences are listed in the tests with their reasons.
 A new difference fails the run, and so does a listed one that no longer happens.
 
 The real libraries are **dev-only**. They are installed in a separate venv and never reach
@@ -19,10 +19,10 @@ production: this folder is outside `backend/`, `monitoring/` and `tests/`, which
 
 ## Running
 
-Set up the venv once:
+Set up the venv once (Python 3.11+):
 
 ```bash
-python3.12 -m venv .venv-diff
+python3 -m venv .venv-diff
 .venv-diff/bin/python -m pip install --require-hashes -r backend/requirements.lock
 .venv-diff/bin/python -m pip install -r devtools/differential/requirements.txt
 ```
@@ -48,4 +48,4 @@ tests/integration/timescale.sh stop
   list with the reason.
 - **A stale entry:** the core changed and now agrees with the library. Remove the entry.
 - **After upgrading Pydantic or SQLAlchemy** in `requirements.txt`, expect a few of either. The
-  core imitates the library's behaviour, not a pinned version of it.
+  core imitates the library's behavior, not a pinned version of it.

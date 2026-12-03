@@ -1,8 +1,8 @@
 # Ephemres Architecture Overview — Version 3.3.6
 
-Ephemres v3.3.6 is engineered around a **Vertical Integration Architecture** — a decoupled, asynchronous, high-performance monitoring platform built entirely on pure Python Standard Library primitives, native Linux kernel sockets, and TimescaleDB/PostgreSQL storage. 
+Ephemres v3.3.6 is engineered around a **Vertical Integration Architecture** — a decoupled, asynchronous, high-performance monitoring platform built with minimal runtime dependencies (`uvicorn`, `httptools`, `uvloop`, `asyncpg`, and system OpenSSL `libcrypto`) while implementing all web routing, ORM, validation, in-memory IPC, PDF rendering, and templating engines natively in-tree (`backend/app/core/`).
 
-By replacing 13 third-party runtime frameworks with 12 in-tree standard library engines (`backend/app/core/`), Ephemres achieves sub-second cold starts, microsecond caching latency, complete immunity from C-extension dependency drift, and robust active/passive multi-protocol network observability.
+By replacing 13 heavy third-party frameworks with 12 primary native core engines (plus 5 internal support modules) in `backend/app/core/`, Ephemres achieves sub-second cold starts, low worker memory usage (~47 MB per worker), deterministic timing, and robust active/passive multi-protocol network observability.
 
 ---
 
@@ -31,11 +31,11 @@ The platform supports pluggable, dual-driver storage via `StorageDriverManager`:
   - **Zero-Daemon Architecture:** Completely replaces external `redis-server` daemon instances, eliminating Unix domain socket timeouts, socket permission drift, and memory bloat.
 * **Multi-Worker Settings & Driver Cluster Synchronization (`SYSTEM_SETTINGS_SYNC`):**
   When running under multiple Uvicorn workers, modifying active storage settings via the Admin UI triggers a PostgreSQL `NOTIFY system_settings_sync` signal. All listening worker processes dynamically reload driver configurations and synchronize active session stores without service downtime or cluster restarts.
-* **Sessions and sign-in lockouts stay in PostgreSQL in both modes:** every request reads the user from the database anyway, and FastStore's file is cleared on reboot. So switching Performance Mode or rebooting signs nobody out. FastStore carries events only.
+* **Sessions and sign-in lockouts stay in PostgreSQL in both modes:** every request reads the user from the database anyway, and FastStore's file is cleared on reboot. So switching Performance Mode or rebooting signs nobody out. FastStore carries live events and ephemeral caches only (`flow:unmatched:*`, `flow:sampled:exporters`).
 
 ### 4. Real-Time Telemetry & Server-Sent Events (SSE)
 * **Native ASGI 3.0 SSE Stream (`GET /api/v1/events/stream`):** Delivers continuous telemetry directly to web browsers using `text/event-stream` mediated by `EventSourceResponse` in `app.core.asgi`.
-* **Structured Event Envelopes:** Emits strongly typed JSON events on every monitoring transition (`STATE_TRANSITION`, `NODE_STATE_CHANGE`, `RCA_INCIDENT`, `ROUTE_HINT`).
+* **Structured Event Envelopes:** Emits strongly typed JSON events on every monitoring transition and topology change (`STATE_TRANSITION`, `NODE_STATE_CHANGE`, `RCA_INCIDENT`, `ROUTE_HINT`, `TOPOLOGY_UPDATED`).
 * **Connection Heartbeat:** Emits a 15-second heartbeat comment (`: heartbeat\n\n`) to keep reverse-proxy connections (Nginx, Traefik, HAProxy) alive.
 
 ### 5. Multi-Protocol Synthetic Probes & SSRF Defense
@@ -49,7 +49,7 @@ The platform supports pluggable, dual-driver storage via `StorageDriverManager`:
 * **Probe Target Restrictions:** Probe targets are resolved and the connection is pinned to the validated IP. Loopback (`127.0.0.0/8`, `::1`), link-local and cloud metadata (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`), and `0.0.0.0/8` are rejected. RFC 1918 private addresses are **allowed**, because probing internal appliances is the purpose of synthetic monitoring. (Outbound alert webhooks use the stricter `app.core.http_client` policy, which also rejects private ranges.)
 
 ### 6. High-Fidelity Route Diagnostics, NetFlow Route Augmentation & RCA Engine
-* **High-Fidelity Traceroute:** Uses `traceroute -n -q 2 -w 3 -m 30 -I` with `CAP_NET_RAW` capability for accurate ICMP route tracing and multi-probe latency parsing.
+* **High-Fidelity Traceroute:** Executes a native in-process raw-socket ICMPv4 traceroute (`SOCK_RAW` / `IPPROTO_ICMP` via `CAP_NET_RAW`, max 30 hops) with multi-probe latency parsing, falling back to `traceroute -n -q 2 -w 1 -m 20 -I`, UDP `traceroute`, and `tracepath -n -m 30` when needed.
 * **Layer-2 Auto-Bypass:** Automatically skips redundant multi-hop traceroutes for devices located on the same direct Layer-2 subnet broadcast domain.
 * **NetFlow Route Augmentation (`flow_path_observations`, `flow_route_changes`, `ROUTE_HINT`):**
   - `ephemres-flowd` decodes IPv4/IPv6 next-hop addresses from NetFlow v5/v9 and IPFIX and records each exporter's forwarding path `(in_if, out_if, next_hop)` per monitored endpoint in `flow_path_observations`.
@@ -69,7 +69,7 @@ The platform supports pluggable, dual-driver storage via `StorageDriverManager`:
 ### 8. Enterprise Alerting Subsystem & Decoupling Invariant
 * **Decoupling Invariant:** Outbound webhooks and email notifications can experience unpredictable network delays, TLS handshakes, or third-party API rate limits (100ms – 10s+). Running alert dispatching inside the `ephemres-engine` monitoring sweep would stall raw ICMP socket reading and blow the critical 32-second sweep budget. To preserve deterministic timing, the **Alert Dispatcher operates entirely within the `ephemres-api` service as an independent asynchronous background task pool**.
 * **Inter-Process Decoupling Pipeline:**
-  1. `ephemres-engine` executes ICMP/TCP probes and publishes transitions to `EventBroker` (`LISTEN/NOTIFY` or FastStore Pub/Sub) in sub-millisecond time.
+  1. `ephemres-engine` executes ICMP probes and publishes transitions to `EventBroker` (`LISTEN/NOTIFY` or FastStore Pub/Sub) in sub-millisecond time.
   2. `TelemetryRelay` running in `ephemres-api` receives the event and enqueues it into an in-memory `asyncio.Queue`.
   3. `AlertDispatcher` pulls from the queue and applies multi-layer filtering:
      - **Scope Filter:** Evaluates target scope (`all` vs. explicit endpoint UUIDs) and severity bitmasks.
@@ -81,51 +81,51 @@ The platform supports pluggable, dual-driver storage via `StorageDriverManager`:
 
 ### 9. Network Flow Telemetry Ingestion Pipeline (`ephemres-flowd`)
 * **Autonomous Ingestion Daemon:** `ephemres-flowd` runs as an independent `systemd` daemon completely isolated from `ephemres-engine` and `ephemres-api`. Even under massive multi-gigabit traffic bursts, ICMP polling and REST API responsiveness remain completely unperturbed.
-* **Async Datagram Sockets & Buffer Allocation:** Listens on UDP port 2055 (NetFlow v5/v9), UDP port 4739 (IPFIX) and, since v3.3.6, UDP port 6343 (sFlow v5), and asks for a 4MB kernel receive buffer (`SO_RCVBUF = 4 * 1024 * 1024`) to absorb high-pps microbursts. The kernel caps the request at `net.core.rmem_max` (about 208 KB on a stock install), so the installer and upgrade raise that limit to 8 MB with `/etc/sysctl.d/90-ephemres.conf` when the host's is lower. flowd logs the size it was granted and warns when it is capped.
+* **Async Datagram Sockets & Buffer Allocation:** Listens on UDP port 2055 (NetFlow v5/v9), UDP port 4739 (IPFIX), and UDP port 6343 (sFlow v5), and requests a 4MB kernel receive buffer (`SO_RCVBUF = 4 * 1024 * 1024`) to absorb high-pps microbursts. The kernel caps the request at `net.core.rmem_max` (about 208 KB on a stock install), so the installer and upgrade raise that limit to 8 MB with `/etc/sysctl.d/90-ephemres.conf` when the host's is lower. `ephemres-flowd` logs the size it was granted and warns when capped.
 * **Zero-Allocation Binary Decoders:** High-throughput `struct.unpack_from` byte-slice parsers with dynamic template caching (1,800s TTL) for NetFlow v9 and IPFIX options/flow records. Data FlowSets that arrive before their template are buffered per `(exporter, source/observation domain)` in a bounded ring buffer (100 FlowSets, 10-second TTL) and decoded once the template arrives.
-* **sFlow v5 Samples (v3.3.6):** `monitoring/flow/sflow_parser.py` reads flow samples (raw packet headers or pre-decoded IPv4/IPv6 records) and turns each into a one-packet flow scaled by the sample's own rate; counter samples are skipped, since interface counters come from `ephemres-snmpd`. sFlow sent to the NetFlow or IPFIX port is recognised by its 32-bit version field.
+* **sFlow v5 Samples:** `monitoring/flow/sflow_parser.py` reads flow samples (raw packet headers or pre-decoded IPv4/IPv6 records) and converts each into a one-packet flow scaled by the sample's own rate (falling back to the global multiplier only when sample rate is `0`); counter samples are skipped, since interface counters come from `ephemres-snmpd`. sFlow sent to the NetFlow or IPFIX port is recognized by its 32-bit version field.
 * **Dual-Role $\mathcal{O}(1)$ In-Memory Correlator:**
-  - Maintains pre-indexed hash maps for sub-microsecond matching without SQL queries.
+  - Maintains pre-indexed hash maps for fast in-memory matching without SQL queries.
   - **Exporter Resolution:** Resolves exporter IP against endpoint primary IPs and `flow_exporter_ips` secondary aliases. The collector asks the correlator before parsing each packet (`admit_exporter`) and drops packets from unknown exporters, so they never reach the aggregator or the database. Unknown exporter IPs are recorded in FastStore (rate-limited to one write per IP every 10 seconds) as a `flow:unmatched:<ip>` key with a 15-minute TTL, a member of `flow:unmatched:set`, and a `flow:unmatched:zset` sorted set pruned to the last 24 hours (capped at 1,000 IPs). These drive the Unmatched Exporter Discovery Banner in the UI.
   - **Traffic Participant Resolution:** Resolves source and destination IPs against monitored inventory endpoints to attribute traffic to internal infrastructure vs. external internet.
 * **Port Normalization & Cardinality Shield:** Normalizes ephemeral client ports (1024–65535) unless recognized as well-known server services (e.g. 8080, 8443, 3306, 5432, 6379, 9200) into a single aggregate representation. This prevents high-entropy ephemeral client ports from exploding TimescaleDB hypertable B-tree index sizes.
-* **In-Process Hand-Off:** The collector passes each datagram's parsed flows straight to the aggregator (`FlowAggregator.ingest`) in the same process; nothing is buffered in FastStore. (Prior to v3.3.5 every flow went through a FastStore stream, whose trimming lost flows above about 1,000 flows/s.) The aggregator writes its 1-minute sums every 10 seconds and keeps them in memory while the database is unreachable, up to `[flow] buffer_memory_limit_mb` (default 512 MB, about 1 KB per conversation and minute); past that it drops new conversations and logs an error. flowd logs flows received, rows stored and anything lost (kernel socket drops, memory cap) every minute.
-* **Untrusted Records (v3.3.6):** Export packets are unauthenticated UDP, so each record is checked before it is summed (`FlowAggregator.ingest`).
-  - *Impossible values:* bytes or packets above 2^50, a protocol above 255 or a port above 65535 leave the record out (counted, logged once a minute). One such record used to make every later write fail.
-  - *Refused writes:* when the database refuses a batch for a value in it, the batch is written again in halves down to single rows and only the refused rows are dropped; an unreachable database still keeps everything for the next flush.
-  - *Exporter clocks:* the v5, v9 and IPFIX parsers pass on the exporter's clock at sending (`export_time`). More than 2 minutes from the arrival time means the clock is wrong by that much, and the flow's times are moved by it; a start still in the future or over a day old is dated at arrival. sFlow is dated by arrival.
+* **In-Process Hand-Off:** The collector passes each datagram's parsed flows straight to the aggregator (`FlowAggregator.ingest`) in the same process; nothing is buffered in FastStore. The aggregator writes its 1-minute sums every 10 seconds and keeps them in memory while the database is unreachable, up to `[flow] buffer_memory_limit_mb` (default 512 MB, about 1 KB per conversation and minute); past that it drops new conversations and logs an error. `ephemres-flowd` logs flows received, rows stored, and any socket or buffer drops every minute.
+* **Untrusted Record Validation:** Export packets are unauthenticated UDP, so each record is validated before aggregation (`FlowAggregator.ingest`):
+  - *Impossible values:* bytes or packets above 2^50, a protocol above 255, or a port above 65535 are dropped at intake (counted, logged at most once per minute), preventing malformed datagrams from poisoning flush batches.
+  - *Refused writes:* when the database refuses a batch for a value in it, the batch is written again in pieces down to single rows and only the refused rows are dropped; an unreachable database keeps the entire batch for the next flush.
+  - *Exporter clocks:* the v5, v9, and IPFIX parsers pass on the exporter's clock at sending (`export_time`). More than 2 minutes from the arrival time means the clock is offset by that difference, and the flow's times are shifted accordingly; a start still in the future or over a day old is dated at arrival. sFlow is dated at arrival.
 * **4-Tier Hierarchical Storage Lifecycle:**
   1. *Tier 1 (In-Memory Accumulator):* flowd's 1-minute sums, flushed every 10 seconds (held longer only while the database is unreachable). A flowd crash loses about 15 seconds of flows: the unwritten 10 seconds plus the 5-second restart, while the UDP ports are closed.
   2. *Tier 2 (1-Minute Rollups):* TimescaleDB hypertable `flow_minute_rollups`, uncompressed for 24 hours, compressed via TimescaleDB columnar compression after 1 day (85%+ disk space reduction), dropped after 90 days by a TimescaleDB retention policy. Per-interface counters live in `flow_interface_minute_rollups` (uncompressed, 7-day retention).
   3. *Tier 3 (Hourly Aggregates):* TimescaleDB continuous aggregate `flow_hourly_rollups` (`materialized_only = false` for real-time tail reads), refreshed every hour, retained for 30 days; `flow_conversation_hourly_rollups` with addresses, TCP flags and ToS, retained for 90 days, which serves top talkers, conversations, anomalies and QoS over more than 2 hours; plus `flow_interface_hourly_rollups` storing hourly interface byte/packet sums and busiest-minute peaks (`peak_in_minute_bytes`, `peak_out_minute_bytes`), retained for 365 days.
-  4. *Tier 4 (Daily Aggregates):* TimescaleDB continuous aggregate `flow_daily_rollups` (`materialized_only = false`), refreshed daily, retained for 365 days, behind the API's fleet-wide `1y` window.
+  4. *Tier 4 (Daily Aggregates):* TimescaleDB continuous aggregate `flow_daily_rollups` (`materialized_only = false`, built directly from `flow_minute_rollups`), refreshed daily, retained for 365 days, behind the API's fleet-wide `1y` window.
 
-### 9a. SNMP Poller (`ephemres-snmpd`, v3.3.6)
-* **Its own daemon,** like `ephemres-flowd`: a slow or silent device never delays ICMP polling or the API. BER encoding, SNMP v2c and v3 and the v3 security model are hand-written (`monitoring/snmp/`), under the same zero-dependency rule as the rest.
-* **What it reads:** interface names, speeds and up/down status, reboots, the interface counters (stored per minute in `snmp_interface_minute_rollups`, hourly in a continuous aggregate) and LLDP/CDP neighbours. Each device's capability profile is learned on first contact, not assumed from its vendor.
-* **Where it shows:** interface traffic is taken from the counters for the minutes that have them and from flows otherwise; neighbours feed the map, root-cause analysis and WAN link-down alerts. Credentials are shared sets, encrypted at rest and write-only through the API.
+### 9a. SNMP Poller (`ephemres-snmpd`)
+* **Autonomous Poller Daemon:** `ephemres-snmpd` runs alongside `ephemres-flowd` so slow or unreachable devices never delay ICMP polling or the API. BER encoding, SNMPv2c/v3, and USM security are implemented directly in Python (`monitoring/snmp/`) with no external SNMP dependencies.
+* **What it reads:** interface names, speeds and up/down status, reboots, the interface counters (stored per minute in `snmp_interface_minute_rollups`, hourly in `snmp_interface_hourly_rollups`) and LLDP/CDP neighbors. Each device's capability profile is learned on first contact, not assumed from its vendor.
+* **Where it shows:** interface traffic is taken from the counters for the minutes that have them and from flows otherwise; neighbors feed the map, root-cause analysis and WAN link-down alerts. Credentials are shared sets, encrypted at rest and write-only through the API.
 * See the [SNMP guide](snmp-guide.md) for the survey command, settings and troubleshooting.
 
 ---
 
-## 10. Layer 0 Core Foundation (Zero-Dependency Engines)
+## 10. Layer 0 Core Foundation (`backend/app/core/`)
 
-At the bedrock of Ephemres v3.3.6 is **Layer 0 (`backend/app/core/`)** — 12 specialized, zero-dependency engines crafted strictly from the Python Standard Library and native Linux system calls:
+At the bedrock of Ephemres v3.3.6 is **Layer 0 (`backend/app/core/`)** — 12 primary native core engines (alongside 5 internal support modules: `annotations.py`, `background.py`, `libcrypto.py`, `pdf_fonts.py`, and `pdf_ttf.py`):
 
-| Module | Engine Functionality | Technical Mechanics & Stdlib Primitives |
+| Module | Engine Functionality | Technical Mechanics & Primitives |
 | :--- | :--- | :--- |
-| **`app.core.asgi`** | Native ASGI 3.0 Web Application | Replaces `fastapi` and `starlette`. Implements `EphemresApp`, regex route matching, dependency resolution (`Depends`), query/path/body extraction, CORS middleware, and `EventSourceResponse` SSE streaming. Since v3.3.6 it also refuses state-changing requests sent from another site's page (`SameOriginWritesMiddleware`) and any request with a NUL character in its path or query string. |
-| **`app.core.orm`** | Native Async Object-Relational Mapper | Replaces `sqlalchemy`. Pure-stdlib async ORM over `asyncpg`: `DeclarativeBase`, `Column`, SQL type compilation, relationship loading, Unit-of-Work `AsyncSession`, and query compilers (`select`, `insert`, `update`, `delete`, `func`, `case`, `text`, `or_`). |
-| **`app.core.schema`** | Pure-Stdlib Type Validation & Serialization | Replaces `pydantic`. Implements `SchemaModel`, `Field`, `validator`, `field_validator`, `model_validator`, `ConfigDict`, and `to_camel` using stdlib `typing`, `inspect`, and `re`. Every field refuses a NUL character in a string and an integer outside 64 bits (v3.3.6). |
-| **`app.core.faststore`** | In-RAM High-Performance Cache & Message Bus | Replaces `redis-server` and `redis-py`. Pure-stdlib in-RAM `/run/ephemres` (`/dev/shm` fallback) SQLite WAL engine with `RLock` isolation. Implements Key-Value with expiry, Sets, Sorted Sets (ZSET), Streams (`XADD` with `maxlen` trimming, `XREADGROUP`, `XACK`), and Pub/Sub. Commands nothing used were removed (the module header lists them and what to use instead). |
-| **`app.core.migrator`** | Native Async Database Migration Engine | Replaces `alembic` and `psycopg2-binary`. Direct PostgreSQL DDL compilation executing revisions `0001` through `0028` over `asyncpg`, recording executed versions in the `alembic_version` state table. |
-| **`app.core.crypto`** | Secret Encryption Engine | Replaces `cryptography` for secrets at rest. AES-256-GCM encryption of alert-channel and SNMP credentials (`ENC:v1:` envelope) with pure-Python HKDF-SHA256 key derivation and legacy-salt fallback decryption. The AES-GCM primitive is called through `ctypes` from the system OpenSSL `libcrypto` (already required by Python's `ssl`/`hashlib`); no Python package is involved. Since v3.3.6 the `ctypes` binding itself lives in `app.core.libcrypto`, which imports no configuration, so the standalone SNMP survey (`monitoring/snmp`) can use it too, for SNMPv3 `AES-128-CFB`, `AES-192-CFB`, `AES-256-CFB`, `DES-CBC`, and `3DES-CBC`. Password hashing is separate: scrypt (`hashlib.scrypt`, `$scrypt$n=131072,r=8,p=1$`, constant-time `hmac.compare_digest`) lives in `app.services.auth_service.ScryptPasswordHasher`, replacing `argon2-cffi`. |
-| **`app.core.restore`** | Cross-Version Database Backup Restore Engine | Schema-reconciling restore engine reconciling TimescaleDB chunk remapping, missing columns, and password hash upgrades across `v3.1.35s`, `v3.3.0`, `v3.3.1n`, and `v3.3.2v+`. |
-| **`app.core.http_client`** | Socket-Level SSRF-Immune HTTP Client | Replaces `httpx`. Asynchronous raw socket HTTP/1.1 client (`asyncio.open_connection`, `ssl`) performing pre-connection DNS validation against RFC 1918, RFC 3927 (cloud metadata `169.254.169.254`), and loopback IPs. |
-| **`app.core.netlink`** | Pure Linux Kernel RTNETLINK Engine | Replaces `psutil`. Pure Linux kernel Netlink binary parser (`AF_NETLINK`, `NETLINK_ROUTE`, `RTM_GETADDR`) and `/proc` stat readers for asynchronous interface and system telemetry. |
-| **`app.core.pdf`** | Direct PostScript/PDF Binary Emitter | Replaces `weasyprint`, `cairo`, `pango`, and `pypdf`. Generates vector-styled executive compliance reports, tables, typography matrices, and Base64 logos without external shared libraries. |
-| **`app.core.template`** | Zero-Dependency Template Compiler | Replaces `jinja2` and `markupsafe`. Supports template inheritance (`{% extends %}`, `{% block %}`), loops, conditionals, and context-aware HTML escaping using pure stdlib regex and AST parsing. |
-| **`app.core.watchdog`** | Linux Systemd Watchdog Supervisor | Pure-stdlib `systemd` watchdog notification client using `sd_notify` protocol over Unix domain datagram sockets (`AF_UNIX`). Each API worker also runs a stall guard: a thread that ends the worker if its event loop has not run for 30 s, so uvicorn replaces it. The systemd watchdog can't see this with 2 workers, because the other worker's heartbeat satisfies it. |
+| **`app.core.asgi`** | Native ASGI 3.0 Web Application | Replaces `fastapi` and `starlette`. Implements `EphemresApp`, regex route matching, dependency resolution (`Depends`), query/path/body extraction, CORS middleware, `SameOriginWritesMiddleware`, NUL path/query guard, and `EventSourceResponse` SSE streaming. |
+| **`app.core.orm`** | Native Async Object-Relational Mapper | Replaces `sqlalchemy`. Async ORM over `asyncpg`: `DeclarativeBase`, `Column`, SQL type compilation, relationship loading, Unit-of-Work `AsyncSession`, and query compilers (`select`, `insert`, `update`, `delete`, `func`, `case`, `text`, `or_`). |
+| **`app.core.schema`** | Native Type Validation & Serialization | Replaces `pydantic`. Implements `SchemaModel`, `Field`, `validator`, `field_validator`, `model_validator`, `ConfigDict`, and `to_camel` using stdlib `typing`, `inspect`, and `re`, rejecting NUL strings and integers outside signed 64-bit range. |
+| **`app.core.faststore`** | In-RAM High-Performance Cache & Message Bus | Replaces `redis-server` and `redis-py`. In-RAM `/run/ephemres` (`/dev/shm` fallback) SQLite WAL engine with `RLock` isolation. Implements Key-Value with expiry, Sets, Sorted Sets (ZSET), Streams (`XADD` with `maxlen` trimming, `XREADGROUP`, `XACK`), and Pub/Sub. |
+| **`app.core.migrator`** | Native Async Database Migration Engine | Replaces `alembic` and `psycopg2-binary`. Direct PostgreSQL DDL compilation executing revisions `0001` through `0028` over `asyncpg`, recording executed versions in `alembic_version`. |
+| **`app.core.crypto`** | Secret Encryption Engine | Replaces `cryptography` for secrets at rest. AES-256-GCM encryption of alert-channel and SNMP credentials (`ENC:v1:` envelope) with HKDF-SHA256 key derivation and legacy-salt fallback decryption via `app.core.libcrypto` (`ctypes` binding to system OpenSSL `libcrypto`), also used by `monitoring/snmp/` for SNMPv3 AES/DES/3DES ciphers. Password hashing uses `hashlib.scrypt` (`$scrypt$n=131072,r=8,p=1$`, `hmac.compare_digest`) in `app.services.auth_service.ScryptPasswordHasher`. |
+| **`app.core.restore`** | Cross-Version Database Backup Restore Engine | Schema-reconciling restore engine handling TimescaleDB chunk remapping, missing columns, and password hash upgrades across `v3.1.35s` through `v3.3.6` (`v3.1.35s`, `v3.2.0`, `v3.3.0`, `v3.3.1n`, `v3.3.2v`, `v3.3.5`, `v3.3.6`). |
+| **`app.core.http_client`** | Socket-Level SSRF-Immune HTTP Client | Replaces `httpx`. `SSRFSafeHttpClient` / `SSRFSafeBackend` performing pre-connection DNS resolution, IP validation (`_validate_resolved_ip`, `validate_outbound_url_async`), NAT64/6to4/mapped-IPv6 unwrapping, TLS ≥ 1.2, and redirect/response caps. |
+| **`app.core.netlink`** | Local Subnet Discovery Helper | Replaces `psutil`. Reads `/proc/net/route`, `/proc/net/if_inet6`, and `fcntl.ioctl` (`SIOCGIFADDR` / `SIOCGIFNETMASK`) across `/sys/class/net/*` (cached for 30 s) to detect directly connected local subnets for Layer-2 traceroute auto-bypass. |
+| **`app.core.pdf`** | Direct PDF 1.5 Binary Emitter | Replaces `weasyprint`, `cairo`, `pango`, and `pypdf`. Emits `%PDF-1.5` streams directly with tables, embedded TrueType fonts, charts, and PNG/JPEG XObjects with no external shared libraries. |
+| **`app.core.template`** | Zero-Dependency Template Compiler | Replaces `jinja2` and `markupsafe`. Supports template inheritance (`{% extends %}`, `{% block %}`), loops, conditionals, and context-aware HTML escaping using stdlib regex and AST parsing. |
+| **`app.core.watchdog`** | Linux Systemd Watchdog Supervisor | `systemd` watchdog notification client using `sd_notify` over Unix domain datagram sockets (`AF_UNIX`), plus a 30 s event-loop stall monitor thread per API worker that exits stuck workers so Uvicorn restarts them. |
 
 Two smaller stdlib helpers live outside `app.core`:
 * **X.509 expiry parsing** (`monitoring/synthetic.py`, `_parse_der_cert_not_after`): a minimal ASN.1 DER reader that extracts the certificate `notAfter` date for `SSL_EXPIRY` probes when the TLS handshake is unverified. It replaces `cryptography.x509` for that one purpose and does not parse `notBefore` or Subject Alternative Names.
@@ -140,7 +140,8 @@ flowchart TD
     subgraph UI_Layer["Frontend & UI Layer (Vue 3 / Vite)"]
         A["Dashboard View (KPI Strip & Dual View)"]
         T["Topology Canvas (Frozen Physics)"]
-        BW["Bandwidth Dashboard (/bandwidth)"]
+        REP["Reports & SLA (/reports)"]
+        BW["Traffic Analytics (/bandwidth)"]
         S["Admin Settings Console (/settings)"]
     end
 
@@ -148,7 +149,6 @@ flowchart TD
         E_STREAM["Native SSE Stream (/api/v1/events/stream)"]
         A -.->|Subscribes| E_STREAM
         T -.->|Subscribes| E_STREAM
-        BW -.->|Subscribes| E_STREAM
     end
 
     subgraph API_Layer["Native API Service Layer (ephemres-api)"]
@@ -157,17 +157,19 @@ flowchart TD
         REPO["Repository Layer (Decoupled Queries)"]
     end
 
-    subgraph Layer0_Core["Layer 0: Zero-Dependency Core Engines (backend/app/core/)"]
+    subgraph Layer0_Core["Layer 0: Native Core Engines (backend/app/core/)"]
         CORE_ASGI["app.core.asgi (ASGI 3.0 & SSE)"]
         CORE_ORM["app.core.orm (Async ORM & Compilers)"]
         CORE_SCHEMA["app.core.schema (SchemaModel Validation)"]
         CORE_FASTSTORE["app.core.faststore (/run/ephemres SQLite WAL)"]
         CORE_MIGRATOR["app.core.migrator (Direct asyncpg DDL)"]
         CORE_CRYPTO["app.core.crypto (AES-256-GCM + HKDF)"]
+        CORE_RESTORE["app.core.restore (Cross-Version Restore)"]
         CORE_HTTP["app.core.http_client (SSRF-Immune Sockets)"]
-        CORE_NETLINK["app.core.netlink (RTNETLINK & /proc)"]
-        CORE_PDF["app.core.pdf (Direct PDF Vector Emitter)"]
+        CORE_NETLINK["app.core.netlink (/proc & ioctl subnets)"]
+        CORE_PDF["app.core.pdf (Direct PDF 1.5 Emitter)"]
         CORE_TMPL["app.core.template (Jinja2-Compatible)"]
+        CORE_WD["app.core.watchdog (sd_notify & Stall Guard)"]
     end
 
     subgraph Storage_Drivers["Pluggable Storage Drivers"]
@@ -179,7 +181,7 @@ flowchart TD
     end
 
     subgraph Monitoring_Core["Monitoring & Diagnostic Engines (ephemres-engine)"]
-        ENG["Monitoring Sweeper (5 pings @ 8s / 28s Headroom)"]
+        ENG["Monitoring Sweeper (5 pings @ 8s, 60s Cycle)"]
         REG["Dynamic EndpointRegistry"]
         SYN["Synthetic Probes (TCP / HTTP / SSL, not yet scheduled)"]
         TR["High-Fidelity Traceroute & L2 Auto-Bypass"]
@@ -217,7 +219,8 @@ flowchart TD
     ENG --> REPO
     ENG --> MGR
 
-    FLOWD --> REPO
+    CORR --> DB
+    AGG --> MGR
     AGG --> DB
     SNMPD --> DB
     SNMPD --> MGR
@@ -243,7 +246,7 @@ flowchart TD
         ASYNC_Q["asyncio.Queue (alert_queue)"]
         DISPATCHER["AlertDispatcher Worker"]
         
-        BROKER_SUB -->|Enqueue in <0.1ms| ASYNC_Q
+        BROKER_SUB -->|"Enqueue in <0.1ms"| ASYNC_Q
         ASYNC_Q -->|Worker Dequeue| DISPATCHER
 
         subgraph Pipeline["Multi-Layer Alert Processing Pipeline"]
@@ -251,9 +254,9 @@ flowchart TD
             SCOPE{"Target Scope & Severity Match?"}
             RCA_SUPP{"Upstream RCA Active?"}
             FLAP_SUPP{"Flapping (>=4 in 10m) / 5m Rate Limit?"}
-            SSRF_CRYPTO["SSRF DNS Pinning & AES-256-GCM Decrypt (app.core.crypto)"]
+            SSRF_CRYPTO["AES-256-GCM Decrypt (app.core.crypto)"]
             FORMATTER["Polyglot Formatters (Teams / Discord / Slack / SMTP)"]
-            DISPATCH_CALL["Async Socket HTTP Client (app.core.http_client)"]
+            DISPATCH_CALL["SSRF-Safe HTTP Client (app.core.http_client)"]
 
             DISPATCHER --> MASTER
             MASTER -->|Yes| SCOPE
@@ -292,10 +295,10 @@ flowchart TD
 ```mermaid
 flowchart TD
     subgraph Network_Exporters["Network Infrastructure (Routers, Switches & Firewalls)"]
-        R1["Cisco / Juniper / Mikrotik / pfSense / Linux"]
-        R1 -->|NetFlow v5/v9 (UDP 2055)| UDP_2055["UDP Port 2055"]
-        R1 -->|IPFIX (UDP 4739)| UDP_4739["UDP Port 4739"]
-        R1 -->|sFlow v5 (UDP 6343)| UDP_6343["UDP Port 6343"]
+        R1["Cisco / Juniper / Mikrotik / Arista / pfSense / Linux"]
+        R1 -->|"NetFlow v5/v9 (UDP 2055)"| UDP_2055["UDP Port 2055"]
+        R1 -->|"IPFIX (UDP 4739)"| UDP_4739["UDP Port 4739"]
+        R1 -->|"sFlow v5 (UDP 6343)"| UDP_6343["UDP Port 6343"]
     end
 
     subgraph Ingestion_Daemon["Autonomous Daemon: ephemres-flowd"]
@@ -304,49 +307,45 @@ flowchart TD
         UDP_4739 --> SO_RCV
         UDP_6343 --> SO_RCV
 
-        DECODER["Zero-Allocation Binary Parser (struct.unpack_from)"]
-        SO_RCV --> DECODER
+        EXP_MAP["Admit Exporter Gate (Primary IP + flow_exporter_ips)"]
+        UNMATCHED["FastStore: flow:unmatched:* (15m keys, 24h zset)"]
+        SO_RCV --> EXP_MAP
+        EXP_MAP -.->|"Unknown Sender (Dropped)"| UNMATCHED
 
-        subgraph Parser_Internals["Decoder & Template Engine"]
+        DECODER["Binary Parsers (struct.unpack_from & sFlow v5)"]
+        EXP_MAP -->|"Known Exporter"| DECODER
+
+        subgraph Parser_Internals["Decoder, Template Engine & Port Normalizer"]
             TMPL_CACHE["Template Cache (1,800s TTL)"]
             RING_BUF["Orphan Data Set Ring Buffer (100 FlowSets, 10s TTL)"]
-            NORM["Ephemeral Port Normalizer (>1024 to single bucket)"]
+            NORM["Ephemeral Port Normalizer (1024–65535 to single bucket)"]
             DECODER --> TMPL_CACHE
             DECODER --> RING_BUF
             DECODER --> NORM
         end
 
-        subgraph Correlator["Dual-Role In-Memory Correlator (O(1))"]
-            EXP_MAP["Exporter Index (Primary IP + flow_exporter_ips)"]
-            PART_MAP["Traffic Participant Index (Monitored Endpoints)"]
-            UNMATCHED["FastStore: flow:unmatched:* (15m keys, 24h zset)"]
-            
-            NORM --> EXP_MAP
-            NORM --> PART_MAP
-            EXP_MAP -.->|Unmapped IP| UNMATCHED
-        end
-
+        PART_MAP["Traffic Participant Correlator (Monitored Endpoints)"]
         ACC["In-Memory Accumulator (cap: buffer_memory_limit_mb)"]
-        NORM --> ACC
+        NORM --> PART_MAP --> ACC
     end
 
     subgraph Storage_Tiers["Hierarchical Storage Lifecycle"]
-        ACC -->|Flush every 10s| TIER2["Tier 2: TimescaleDB flow_minute_rollups (90d Retention)"]
+        ACC -->|Flush every 10s| TIER2["Tier 2: flow_minute_rollups (90d) & flow_interface_minute_rollups (7d)"]
         TIER2 -.->|After 1 Day| TIER2_COMP["TimescaleDB Columnar Compression (85%+ Savings)"]
         
-        TIER2 -->|Continuous Aggregate| TIER3["Tier 3: flow_hourly_rollups & flow_conversation_hourly_rollups"]
-        TIER3 -->|Continuous Aggregate| TIER4["Tier 4: flow_daily_rollups (365d Retention)"]
+        TIER2 -->|Continuous Aggregate| TIER3["Tier 3: flow_hourly_rollups, flow_conversation_hourly_rollups & flow_interface_hourly_rollups"]
+        TIER2 -->|Continuous Aggregate| TIER4["Tier 4: flow_daily_rollups (365d Retention)"]
     end
 
     subgraph UI_API["Operator Presentation Layer"]
         API["Native Bandwidth Router (/api/v1/bandwidth/*)"]
         TIER2 -->|Traffic Series, App Mix & Conversations| API
-        TIER3 -->|Multi-Day Trends| API
+        TIER3 -->|Multi-Day Trends & Interface Peaks| API
         TIER4 -->|Annual Capacity Planning| API
         UNMATCHED -.->|Discovery Banner| API
 
-        DASH["Bandwidth Dashboard (/bandwidth)"]
-        EP_TAB["Endpoint Detail (Flow Telemetry Tab)"]
+        DASH["Traffic Analytics (/bandwidth)"]
+        EP_TAB["Endpoint Detail (Bandwidth & Flow Telemetry Tab)"]
         API --> DASH
         API --> EP_TAB
     end

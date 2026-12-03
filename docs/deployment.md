@@ -17,7 +17,7 @@ This guide details the procedures for installing, maintaining, and upgrading the
 - **Zero External Daemons:** `redis-server` is **NOT** required. FastStore runs in-memory in `/run/ephemres` (falling back to `/dev/shm`).
 - **Zero Heavy C-Libraries:** `libpango-1.0-0`, `libcairo2`, and `pypdf` are **NOT** required. PDF reports are emitted directly by `app.core.pdf`.
 - **Time Synchronization & Timezone:** Accurate system clock via NTP (`systemd-timesyncd` or `chrony`) and server timezone configured to match the operational region. Critical for TimescaleDB telemetry partitioning, RTT graph rendering, flow rollup boundaries, and SLA calculations.
-- **Network Permissions:** The `ephemres-engine` daemon requires `CAP_NET_RAW` capability to send raw ICMP packets. `ephemres-flowd` binds UDP 2055 (NetFlow), UDP 4739 (IPFIX), and UDP 6343 (sFlow v5). `ephemres-snmpd` sends from ephemeral UDP ports to port 161 on polled devices.
+- **Network Permissions:** `ephemres-engine` and `ephemres-api` receive `CAP_NET_RAW` via systemd `AmbientCapabilities` (raw ICMP sweeps and on-demand diagnostics). `ephemres-flowd` receives `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, listening on UDP 2055 (NetFlow), UDP 4739 (IPFIX), and UDP 6343 (sFlow v5). `ephemres-snmpd` requires no Linux capabilities (`CapabilityBoundingSet=`, `NoNewPrivileges=yes`) and sends from ephemeral UDP ports to port 161 on polled devices.
 
 ---
 
@@ -54,16 +54,17 @@ cd /opt/ephemres/deploy
 1. Adds the NodeSource (Node.js 20), PGDG, and Timescale apt repositories, then installs `postgresql-16`, `timescaledb-2-postgresql-16`, `python3-venv`, `python3-pip`, `nginx`, `certbot`, `traceroute`, `libcap2-bin`, and `nodejs`.
 2. Creates dedicated system user `ephemres` and minimal virtual environment at `/opt/ephemres/venv` (installing only the 6 pinned, hash-checked packages from `backend/requirements.lock`: `uvicorn`, `httptools`, `uvloop`, `asyncpg`, `click`, `h11`).
 3. Compiles the Vue 3 production bundle (`npm run build`).
-4. Generates `/etc/ephemres/ephemres.env`, `/etc/ephemres/config.toml` with v3.3.6 defaults, and a self-signed TLS certificate carrying `subjectAltName` entries for the configured domain, host addresses, and FQDN.
-5. Runs native async database migrations (`python3 -m app.core.migrator upgrade head`, revisions `0001`–`0028`).
-6. Sets `cap_net_raw+ep` on the `traceroute` binary. The daemons receive `CAP_NET_RAW` from `AmbientCapabilities` in their systemd units; no capability is placed on the Python interpreter.
-7. Enables and starts systemd units (`ephemres-api`, `ephemres-engine`, `ephemres-snmpd`, `ephemres-flowd` if enabled, `nginx`).
+4. Generates `/etc/ephemres/ephemres.env`, `/etc/ephemres/config.toml` with v3.3.6 defaults, `/etc/sudoers.d/ephemres`, `/etc/logrotate.d/ephemres`, `/etc/sysctl.d/90-ephemres.conf` (`net.core.rmem_max=8388608`), and a self-signed TLS certificate carrying `subjectAltName` entries for the configured domain, host addresses, and FQDN.
+5. Tunes TimescaleDB (`timescaledb-tune`), configures `timescaledb.telemetry_level = off` and `timescaledb.max_tuples_decompressed_per_dml_transaction = 0` on the `netmon` database, and runs native async database migrations (`python3 -m app.core.migrator upgrade head`, revisions `0001`–`0028`).
+6. Seeds the initial `admin` account with a randomly generated 20-character password (`must_change_password = TRUE`, displayed once at the end of installation and never written to disk).
+7. Sets `cap_net_raw+ep` on the `traceroute` binary. The daemons receive `CAP_NET_RAW` from `AmbientCapabilities` in their systemd units; no capability is placed on the Python interpreter.
+8. Enables and starts systemd units (`ephemres-api`, `ephemres-engine`, `ephemres-snmpd`, `ephemres-flowd` when enabled, `nginx`).
 
 ---
 
 ## 3. Upgrading to Version 3.3.6 (Zero Historical Data Loss)
 
-### From v3.3.5, v3.3.2.v or v3.3.0: run v3.3.6's own script
+### From v3.3.5, v3.3.2v or v3.3.0: run v3.3.6's own script
 
 The `upgrade.sh` already installed by those releases can't do this upgrade properly: it fetches
 its own release again unless told otherwise, and it never installs what v3.3.6 adds (the
@@ -111,29 +112,25 @@ sudo EPHEMRES_BRANCH=v3.3.7 bash /opt/ephemres/deploy/upgrade.sh   # name the re
    - The refreshed unit files grant `CAP_NET_RAW` to the daemons.
 4. **Smart Config Migration**: patches `/etc/ephemres/config.toml` with current defaults:
    - 5 pings at 8 s, a 2-session limit, FastStore in-RAM storage;
-   - missing `[flow]` keys (`enabled`, `netflow_port`, `ipfix_port`, `sflow_port`, `sampling_multiplier`, `buffer_memory_limit_mb`; `route_change_minutes` and `route_ecmp_share` fall back to built-in defaults unless set in `config.toml`).
+   - appends a `[flow]` section if none exists (existing `[flow]` sections are left intact; omitted keys such as `sflow_port`, `route_change_minutes`, and `route_ecmp_share` fall back to built-in defaults).
 5. **Code & Dependency Sync**:
    - Copies the release into `/opt/ephemres`.
    - Installs the pinned packages in `backend/requirements.lock` from the files downloaded in
      step 1: `uvicorn`, `httptools`, `uvloop`, `asyncpg`, and uvicorn's `click` and `h11`. It
      goes online only if a package has to be built for this platform.
    - Removes the unused packages older releases installed with `uvicorn[standard]`.
-6. **Native Async Migrations**: runs `python3 -m app.core.migrator upgrade head`, which applies
-   all database revisions and keeps all historical TimescaleDB hypertable data.
+6. **Native Async Migrations & Default Credential Check**: runs `python3 -m app.core.migrator upgrade head` (preserving all historical TimescaleDB hypertable data), then runs `python3 -m app.seed_admin --rotate-default`: if `admin` still holds the legacy installer default password, it rotates it to a random temporary password written to root-only `/opt/ephemres/admin_password_reset.txt` (with `must_change_password = TRUE`) and strips `DEFAULT_ADMIN_PASSWORD` from `.env` files.
 7. **Unit Refresh & Daemon Restart**:
-   - Refreshes the `ephemres-api`, `ephemres-engine`, `ephemres-flowd` and `ephemres-snmpd`
-     units, reloads systemd and enables them at boot.
+   - Refreshes all four systemd unit files, reloads `systemd`, and enables `ephemres-api`, `ephemres-engine`, and `ephemres-snmpd` at boot (`ephemres-flowd` is enabled only when flow ingestion is active).
    - Restarts `ephemres-api`, `ephemres-engine`, `ephemres-snmpd` and `nginx`.
    - If flow ingestion is on, starts `ephemres-flowd` and opens UDP 2055, 4739 and 6343 in UFW.
 8. **Health Verification**: checks that the API answers `/api/v1/health`.
 
-**If the upgrade fails after the services stopped** (since v3.3.6), it acts on how far it got:
+**If the upgrade fails after the services stopped**, recovery depends on how far the run progressed:
 - **Before the new code was copied in:** it starts the stopped services again, on the old version.
 - **After the database migrations:** it starts the new services.
 - **In between** (new code, database not migrated): it leaves the services stopped and says
   so, naming the pre-upgrade backup. Neither version can run against that database.
-
-Until v3.3.6, any failure after the stop left monitoring and alerting down until someone noticed.
 
 ### After Upgrading to v3.3.6: the Content-Security-Policy Header
 New installs send a `Content-Security-Policy` header with the page (see [Security §9.E](security.md)). `upgrade.sh` automatically inserts `add_header Content-Security-Policy` from `deploy/nginx.conf.template` into `/etc/nginx/sites-available/ephemres` when it matches the shipped layout (saving a backup at `ephemres.pre-csp`, running `nginx -t`, and restoring on failure). Hand-edited sites, sites with a custom CSP, and kept legacy `netmon` sites are left alone with a notice — check and add the header by hand on those servers:
@@ -160,17 +157,19 @@ It refuses to run while `ephemres-api` or `ephemres-engine` is down, while a `ne
 
 ---
 
-## 4. Disaster Recovery & Backup Restoration (Same-Version or Cross-Version `v3.1.35s` / `v3.3.0` / `v3.3.1n` / `v3.3.2v` / `v3.3.5` $\rightarrow$ `v3.3.6`)
+## 4. Disaster Recovery & Backup Restoration (Same-Version or Cross-Version `v3.1.35s` / `v3.2.0` / `v3.3.0` / `v3.3.1n` / `v3.3.2v` / `v3.3.5` → `v3.3.6`)
 
-Ephemres includes an automated schema-reconciling restore engine (`deploy/restore.sh` / `python3 -m app.core.restore`) that safely migrates backups from `v3.1.35s` (end of support), `v3.3.0` (LTS), `v3.3.1n`, `v3.3.2v`, `v3.3.5`, or `v3.3.6`:
+Ephemres includes an automated schema-reconciling restore engine (`deploy/restore.sh` / `python3 -m app.core.restore`) that safely migrates backups from `v3.1.35s` (end of support), `v3.2.0`, `v3.3.0` (LTS), `v3.3.1n`, `v3.3.2v`, `v3.3.5`, or `v3.3.6`:
 
 ```bash
 # Interactive restore (prompts for a new admin password; leave blank to keep the one in the backup)
 sudo bash /opt/ephemres/deploy/restore.sh /var/backups/ephemres/ephemres_backup_YYYYMMDD.sql.gz
 
-# Non-interactive restore that also sets a new admin password (forced change at first login).
-# Note: a password given with --admin-password is visible to other local users in the process list
-# while the restore runs; use the interactive prompt where that matters.
+# Non-interactive restore via environment variable (avoids exposing password in ps/argv)
+sudo bash -c 'EPHEMRES_RESTORE_ADMIN_PASSWORD="NewSecureAdminPassword123!" \
+  /opt/ephemres/deploy/restore.sh /var/backups/ephemres/ephemres_backup_YYYYMMDD.sql.gz'
+
+# Or via --admin-password CLI flag (note: visible to local users in the process list while running)
 sudo bash /opt/ephemres/deploy/restore.sh /var/backups/ephemres/ephemres_backup_YYYYMMDD.sql.gz \
   --admin-password 'NewSecureAdminPassword123!'
 ```
@@ -227,27 +226,26 @@ sampling_multiplier = 1
 buffer_memory_limit_mb = 512
 route_change_minutes = 3
 route_ecmp_share = 0.2
+
+[logging]
+level = "INFO"
+log_dir = "/var/log/ephemres"
 ```
 
 > [!NOTE]
-> **`[api] allowed_origins`** lists the addresses a front end may be served from when it is not the API's own address. It sets the CORS headers and, since v3.3.6, decides which pages may send changes: a `POST`, `PUT`, `PATCH` or `DELETE` from a page at another address answers `403`. A page served by the same nginx site as the API always passes, whatever this list holds, so the placeholder value is harmless on a standard install.
+> **`[api] allowed_origins`** lists the addresses a front end may be served from when it is not the API's own address. It sets the CORS headers and decides which pages may send changes: a `POST`, `PUT`, `PATCH` or `DELETE` from a page at another address answers `403`. A page served by the same nginx site as the API always passes, whatever this list holds, so the placeholder value is harmless on a standard install.
 >
-> **`[flow] sampling_multiplier`** accepts 1 to 1,000,000 (v3.3.6); the service refuses to start with a larger value. It applies to exporters that sample without reporting their rate.
+> **`[flow] sampling_multiplier`** accepts 1 to 1,000,000; the service refuses to start with a larger value. It applies to exporters that sample without reporting their rate.
 
 > [!NOTE]
 > **Performance Mode Toggling**:
-> **Performance Mode** (switching between Standard PostgreSQL Mode and FastStore in-memory event routing) is managed live from the **Admin Settings UI $\rightarrow$ Data collection** tab (`PATCH /api/v1/settings`), which instantly synchronizes across all worker processes via PostgreSQL `LISTEN`/`NOTIFY`.
+> **Performance Mode** (switching between Standard PostgreSQL Mode and FastStore in-memory event routing) is managed live from the **Admin Settings UI → Data collection** tab (`PATCH /api/v1/settings`), which instantly synchronizes across all worker processes via PostgreSQL `LISTEN`/`NOTIFY`.
 
 ---
 
 ## 6. Service Management & Logging
 
-**ephemres-snmpd (v3.3.6)** is installed, enabled and started by `install.sh` and `upgrade.sh`, and
-stays running: it polls nothing until SNMP is switched on in Settings, so the web UI needs no
-sudo rule for it. If it fails to start during an upgrade, the upgrade warns and carries on (the
-other services do not depend on it). It runs as `ephemres` with no capabilities and a database
-pool of 5, which the API's startup connection-budget check counts. `ephemres-api.service` now sets
-`PYTHONPATH=/opt/ephemres/backend:/opt/ephemres`, which the SNMP Test button needs.
+**`ephemres-snmpd`** is installed, enabled and started by `install.sh` and `upgrade.sh`, and stays running: it polls nothing until SNMP is switched on in Settings, so the web UI needs no sudo rule for it. If it fails to start during an upgrade, the upgrade warns and carries on (the other services do not depend on it). It runs as `ephemres` with no capabilities and a database pool of 5, which the API's startup connection-budget check counts. `ephemres-api.service` sets `PYTHONPATH=/opt/ephemres/backend:/opt/ephemres` so the Settings SNMP **Test** button can invoke the survey module.
 
 ```bash
 # Check service status across all daemons
@@ -303,7 +301,7 @@ Ephemres dispatches outbound incident notifications directly to external endpoin
 | **Slack Webhooks** | TCP 443 (HTTPS) | Block Kit notifications (`hooks.slack.com`) |
 | **Corporate SMTP Relays** | TCP 587 (STARTTLS), TCP 465 (SMTPS), or TCP 25 | Outbound alert emails to corporate exchange / cloud mail gateways |
 | **External NTP Servers** | UDP 123 | Continuous system clock synchronization |
-| **Polled devices (SNMP, v3.3.6)** | UDP 161 to each device, replies back | ephemres-snmpd polling and the Settings **Test** button. Devices must allow the server's address (ACLs, Meraki MX allow list, Sophos device access); see `docs/snmp-guide.md` |
+| **Polled devices (SNMP)** | UDP 161 to each device, replies back | `ephemres-snmpd` polling and the Settings **Test** button. Devices must allow the server's address (ACLs, Meraki MX allow list, Sophos device access); see [SNMP Guide](snmp-guide.md) |
 
 ---
 
@@ -350,3 +348,36 @@ Because legacy `$argon2id$` hashes cannot be validated without external C librar
    (Format: `username<TAB>temporary_password`).
 4. Administrators must securely distribute these temporary credentials to affected users and delete `/opt/ephemres/legacy_password_resets.txt`.
 5. Upon first login with their temporary password, users are required to set a new password.
+
+---
+
+## 10. Ongoing Maintenance & Decommissioning
+
+### Updating Provider IP Ranges (`update-provider-ranges.sh`)
+The Traffic page resolves external public IP addresses against published address tables for Microsoft 365 & Teams, Google, AWS & CloudFront, Cloudflare, and Zoom (`backend/app/data/provider_ranges.json`). To refresh those ranges between releases:
+
+```bash
+# Preview changes without modifying the live table
+sudo /opt/ephemres/deploy/update-provider-ranges.sh --check
+
+# Update backend/app/data/provider_ranges.json in place (API reloads within 5 minutes, no restart needed)
+sudo /opt/ephemres/deploy/update-provider-ranges.sh
+```
+
+Options:
+- `--check`: downloads and reports diff counts without writing changes.
+- `--from-dir DIR`: reads pre-downloaded provider lists (`microsoft.json`, `google.json`, `amazon.json`, `cloudflare-v4.txt`, `cloudflare-v6.txt`, `zoom.txt`) for air-gapped servers without Internet access.
+- `--output FILE`: writes the generated JSON table to a custom path instead of `backend/app/data/provider_ranges.json`.
+
+If any upstream fetch fails, the existing table is left untouched.
+
+### Uninstalling / Decommissioning (`uninstall.sh`)
+To stop and remove Ephemres systemd services, sudoers/sysctl rules, and Nginx site routing:
+
+```bash
+sudo /opt/ephemres/deploy/uninstall.sh [--purge-data] [--yes] [--force-purge]
+```
+
+- **Safety Backup:** Before removing services, `uninstall.sh` dumps a timestamped backup to `/var/backups/ephemres/ephemres_decommission_backup_<TIMESTAMP>.sql` alongside its `<backup>.key` secret-encryption key.
+- **`--purge-data` (`--purge`, `-p`):** Drops the `netmon` PostgreSQL database and `netmon_user` role and deletes `/opt/ephemres`, `/etc/ephemres`, `/run/ephemres`, and `/var/log/ephemres` (refuses to purge if the safety backup failed unless `--force-purge` is also specified).
+- **`--yes` (`-y`):** Skips interactive confirmation prompts.
